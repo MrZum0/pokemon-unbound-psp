@@ -37,7 +37,8 @@ pub trait RomPageReader {
 pub struct RomPageCache {
     reader: Box<dyn RomPageReader>,
     rom_len: usize,
-    pages: Vec<Vec<u8>>,
+    pages: Vec<u8>,
+    slots: usize,
     tags: Vec<u32>,
     stamp: Vec<u64>,
     clock: u64,
@@ -47,22 +48,45 @@ pub struct RomPageCache {
 
 impl RomPageCache {
     pub fn new(reader: Box<dyn RomPageReader>, num_slots: usize) -> Self {
+        Self::try_new(reader, num_slots).expect("failed to allocate RomPageCache slab")
+    }
+
+    /// Fallible single-slab LRU ROM page cache constructor (1 contiguous allocation instead of N).
+    pub fn try_new(reader: Box<dyn RomPageReader>, num_slots: usize) -> Option<Self> {
         let slots = num_slots.max(4);
+        let slab_bytes = slots.checked_mul(ROM_PAGE_SIZE)?;
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(slab_bytes).ok()?;
+        pages.resize(slab_bytes, 0);
+
+        let mut tags = Vec::new();
+        tags.try_reserve_exact(slots).ok()?;
+        tags.resize(slots, u32::MAX);
+
+        let mut stamp = Vec::new();
+        stamp.try_reserve_exact(slots).ok()?;
+        stamp.resize(slots, 0);
+
         let rom_len = reader.rom_len();
-        Self {
+        Some(Self {
             reader,
             rom_len,
-            pages: (0..slots).map(|_| vec![0u8; ROM_PAGE_SIZE]).collect(),
-            tags: vec![u32::MAX; slots],
-            stamp: vec![0u64; slots],
+            pages,
+            slots,
+            tags,
+            stamp,
             clock: 0,
             hits: 0,
             misses: 0,
-        }
+        })
     }
 
     pub fn rom_len(&self) -> usize {
         self.rom_len
+    }
+
+    pub fn slab_bytes(&self) -> usize {
+        self.pages.len()
     }
 
     fn fetch_page(&mut self, page_idx: u32) -> usize {
@@ -77,14 +101,18 @@ impl RomPageCache {
         // Evict least-recently-used slot
         let mut lru_slot = 0usize;
         let mut min_stamp = u64::MAX;
-        for (i, &st) in self.stamp.iter().enumerate() {
+        for (i, &st) in self.stamp.iter().enumerate().take(self.slots) {
             if st < min_stamp {
                 min_stamp = st;
                 lru_slot = i;
             }
         }
         let byte_off = (page_idx as usize) * ROM_PAGE_SIZE;
-        self.reader.read_page(byte_off, &mut self.pages[lru_slot]);
+        let slab_off = lru_slot * ROM_PAGE_SIZE;
+        self.reader.read_page(
+            byte_off,
+            &mut self.pages[slab_off..slab_off + ROM_PAGE_SIZE],
+        );
         self.tags[lru_slot] = page_idx;
         self.stamp[lru_slot] = self.clock;
         self.misses += 1;
@@ -98,7 +126,7 @@ impl RomPageCache {
         let page_idx = (offset / ROM_PAGE_SIZE) as u32;
         let inner = offset & (ROM_PAGE_SIZE - 1);
         let slot = self.fetch_page(page_idx);
-        self.pages[slot][inner]
+        self.pages[slot * ROM_PAGE_SIZE + inner]
     }
 
     pub fn read_u16(&mut self, offset: usize) -> u16 {
@@ -196,7 +224,7 @@ pub struct GbaBus {
     pub ewram: Vec<u8>,
     pub iwram: Vec<u8>,
     pub pram: [u8; PRAM_SIZE],
-    pub vram: [u8; VRAM_SIZE],
+    pub vram: Vec<u8>,
     pub oam: [u8; OAM_SIZE],
     pub dirty_vram_mask: u32,
     pub iwram_generation: u32,
@@ -212,6 +240,7 @@ pub struct GbaBus {
     pub irq_flags: u16,
     pub ime: u16,
     pub halted: bool,
+    pub intr_wait_mask: u16,
     pub waitcnt: u16,
     pub postflg: u8,
     bg2x_latch: i32,
@@ -229,7 +258,7 @@ impl GbaBus {
             ewram: vec![0u8; 256 * 1024],
             iwram: vec![0u8; 32 * 1024],
             pram: [0u8; PRAM_SIZE],
-            vram: [0u8; VRAM_SIZE],
+            vram: vec![0u8; VRAM_SIZE],
             oam: [0u8; OAM_SIZE],
             dirty_vram_mask: 0x00FF_FFFF,
             iwram_generation: 0,
@@ -245,6 +274,7 @@ impl GbaBus {
             irq_flags: 0,
             ime: 0,
             halted: false,
+            intr_wait_mask: 0,
             waitcnt: 0,
             postflg: 1,
             bg2x_latch: 0,
@@ -271,6 +301,7 @@ impl GbaBus {
         self.irq_flags = 0;
         self.ime = 0;
         self.halted = false;
+        self.intr_wait_mask = 0;
         self.dma = [DmaChannel::default(); 4];
         self.timers = [TimerChannel::default(); 4];
     }
@@ -992,5 +1023,18 @@ mod tests {
         assert_eq!(bus.read32(0x0200_0000), 0xDEAD_BEEF);
         assert_eq!(bus.read32(0x0200_0004), 0xCAFE_BABE);
         assert_ne!(bus.irq_flags & (1 << 11), 0);
+    }
+
+    #[test]
+    fn gba_bus_fits_compactly_on_psp_stack_and_flat_cache_uses_single_slab() {
+        assert!(
+            core::mem::size_of::<GbaBus>() <= 16 * 1024,
+            "GbaBus is {} bytes on stack, risking PSP thread stack overflow",
+            core::mem::size_of::<GbaBus>()
+        );
+        let backing = vec![0x5Au8; ROM_PAGE_SIZE * 6];
+        let cache = RomPageCache::try_new(Box::new(MemReader(backing)), 4)
+            .expect("flat slab cache allocation");
+        assert_eq!(cache.slab_bytes(), 4 * ROM_PAGE_SIZE);
     }
 }

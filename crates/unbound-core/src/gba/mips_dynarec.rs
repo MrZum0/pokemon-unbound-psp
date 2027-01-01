@@ -14,6 +14,7 @@ const A0: u32 = 4; // *mut CpuContext
 const T0: u32 = 8;
 const T1: u32 = 9;
 const T2: u32 = 10;
+const T3: u32 = 11;
 const T4: u32 = 12;
 const T5: u32 = 13;
 const T6: u32 = 14;
@@ -37,9 +38,6 @@ const fn mips_lui(rt: u32, imm: u16) -> u32 {
 }
 const fn mips_ori(rt: u32, rs: u32, imm: u16) -> u32 {
     mips_i(0x0D, rs, rt, imm)
-}
-const fn mips_addiu(rt: u32, rs: u32, imm: i16) -> u32 {
-    mips_i(0x09, rs, rt, imm as u16)
 }
 const fn mips_lw(rt: u32, offset: i16, base: u32) -> u32 {
     mips_i(0x23, base, rt, offset as u16)
@@ -77,6 +75,9 @@ const fn mips_sra(rd: u32, rt: u32, sa: u32) -> u32 {
 const fn mips_sltiu(rt: u32, rs: u32, imm: u16) -> u32 {
     mips_i(0x0B, rs, rt, imm)
 }
+const fn mips_sltu(rd: u32, rs: u32, rt: u32) -> u32 {
+    mips_r(rs, rt, rd, 0, 0x2B)
+}
 const fn mips_jr(rs: u32) -> u32 {
     mips_r(rs, 0, 0, 0, 0x08)
 }
@@ -93,6 +94,7 @@ pub struct CompiledBlock {
 
 pub struct MipsDynarec {
     code_buf: Vec<u32>,
+    capacity_words: usize,
     blocks: Vec<CompiledBlock>,
     hint_addrs: Vec<u32>,
     pub compiled_count: u32,
@@ -101,13 +103,19 @@ pub struct MipsDynarec {
 
 impl MipsDynarec {
     pub fn new(capacity_bytes: usize) -> Self {
+        let capacity_words = (capacity_bytes / 4).max(256);
         Self {
-            code_buf: Vec::with_capacity(capacity_bytes / 4),
+            code_buf: Vec::with_capacity(capacity_words),
+            capacity_words,
             blocks: Vec::new(),
             hint_addrs: Vec::new(),
             compiled_count: 0,
             executed_blocks: 0,
         }
+    }
+
+    pub fn code_bytes_used(&self) -> usize {
+        self.code_buf.len() * 4
     }
 
     pub fn seed_hints(&mut self, hints: &[BlockHint]) {
@@ -137,20 +145,94 @@ impl MipsDynarec {
         }
     }
 
-    /// Emits MIPS sequence updating CPSR N & Z flags in `ctx.cpsr` (offset 64) from result in `res_reg`.
+    /// Emits MIPS sequence updating CPSR N & Z flags in `ctx.cpsr` (offset 64) from `res_reg`,
+    /// preserving C and V flags untouched.
     fn emit_update_nz(out: &mut Vec<u32>, res_reg: u32) {
-        // Load CPSR -> T4, clear N & Z bits (0x3FFF_FFFF)
         out.push(mips_lw(T4, 64, A0));
         out.push(mips_lui(T5, 0x3FFF));
         out.push(mips_ori(T5, T5, 0xFFFF));
         out.push(mips_and(T4, T4, T5));
-        // N flag: res & 0x8000_0000
         out.push(mips_lui(T5, 0x8000));
         out.push(mips_and(T6, res_reg, T5));
         out.push(mips_or(T4, T4, T6));
-        // Z flag: (res < 1) << 30
         out.push(mips_sltiu(T6, res_reg, 1));
         out.push(mips_sll(T6, T6, 30));
+        out.push(mips_or(T4, T4, T6));
+        out.push(mips_sw(T4, 64, A0));
+    }
+
+    /// Updates CPSR N, Z, and C (from `carry_bit_reg` bit 0) while preserving V.
+    fn emit_update_nzc(out: &mut Vec<u32>, res_reg: u32, carry_bit_reg: u32) {
+        out.push(mips_lw(T4, 64, A0));
+        out.push(mips_lui(T5, 0x1FFF));
+        out.push(mips_ori(T5, T5, 0xFFFF));
+        out.push(mips_and(T4, T4, T5));
+        out.push(mips_lui(T5, 0x8000));
+        out.push(mips_and(T6, res_reg, T5));
+        out.push(mips_or(T4, T4, T6));
+        out.push(mips_sltiu(T6, res_reg, 1));
+        out.push(mips_sll(T6, T6, 30));
+        out.push(mips_or(T4, T4, T6));
+        out.push(mips_sll(T6, carry_bit_reg, 31));
+        out.push(mips_srl(T6, T6, 2));
+        out.push(mips_or(T4, T4, T6));
+        out.push(mips_sw(T4, 64, A0));
+    }
+
+    /// Updates CPSR N, Z, C, and V for `res = lhs + rhs` (`lhs` in `T0`, `rhs` in `T1`, `res` in `T2`).
+    fn emit_update_nzcv_add(out: &mut Vec<u32>) {
+        out.push(mips_lw(T4, 64, A0));
+        out.push(mips_lui(T5, 0x0FFF));
+        out.push(mips_ori(T5, T5, 0xFFFF));
+        out.push(mips_and(T4, T4, T5));
+        // N
+        out.push(mips_lui(T5, 0x8000));
+        out.push(mips_and(T6, T2, T5));
+        out.push(mips_or(T4, T4, T6));
+        // Z
+        out.push(mips_sltiu(T6, T2, 1));
+        out.push(mips_sll(T6, T6, 30));
+        out.push(mips_or(T4, T4, T6));
+        // C: unsigned (res < lhs)
+        out.push(mips_sltu(T6, T2, T0));
+        out.push(mips_sll(T6, T6, 29));
+        out.push(mips_or(T4, T4, T6));
+        // V: (~(lhs ^ rhs) & (lhs ^ res)) >> 31 << 28
+        out.push(mips_xor(T5, T0, T1));
+        out.push(mips_nor(T5, T5, ZERO));
+        out.push(mips_xor(T6, T0, T2));
+        out.push(mips_and(T6, T5, T6));
+        out.push(mips_srl(T6, T6, 31));
+        out.push(mips_sll(T6, T6, 28));
+        out.push(mips_or(T4, T4, T6));
+        out.push(mips_sw(T4, 64, A0));
+    }
+
+    /// Updates CPSR N, Z, C, and V for `res = lhs - rhs` (`lhs` in `T0`, `rhs` in `T1`, `res` in `T2`).
+    fn emit_update_nzcv_sub(out: &mut Vec<u32>) {
+        out.push(mips_lw(T4, 64, A0));
+        out.push(mips_lui(T5, 0x0FFF));
+        out.push(mips_ori(T5, T5, 0xFFFF));
+        out.push(mips_and(T4, T4, T5));
+        // N
+        out.push(mips_lui(T5, 0x8000));
+        out.push(mips_and(T6, T2, T5));
+        out.push(mips_or(T4, T4, T6));
+        // Z
+        out.push(mips_sltiu(T6, T2, 1));
+        out.push(mips_sll(T6, T6, 30));
+        out.push(mips_or(T4, T4, T6));
+        // C: unsigned (lhs >= rhs) == !(lhs < rhs)
+        out.push(mips_sltu(T6, T0, T1));
+        out.push(mips_sltiu(T6, T6, 1));
+        out.push(mips_sll(T6, T6, 29));
+        out.push(mips_or(T4, T4, T6));
+        // V: ((lhs ^ rhs) & (lhs ^ res)) >> 31 << 28
+        out.push(mips_xor(T5, T0, T1));
+        out.push(mips_xor(T6, T0, T2));
+        out.push(mips_and(T6, T5, T6));
+        out.push(mips_srl(T6, T6, 31));
+        out.push(mips_sll(T6, T6, 28));
         out.push(mips_or(T4, T4, T6));
         out.push(mips_sw(T4, 64, A0));
     }
@@ -166,20 +248,15 @@ impl MipsDynarec {
             return Some(existing);
         }
 
-        // Pad code_buf to 64-byte (16-word) PSP I-cache line boundary
-        while (self.code_buf.len() & 15) != 0 {
-            self.code_buf.push(mips_nop());
-        }
-        let start_offset = self.code_buf.len();
         let mut emitted: Vec<u32> = Vec::with_capacity(64);
         let mut consumed = 0usize;
 
         for &op in thumb_words {
-            if emitted.len() + 20 > MAX_BLOCK_MIPS_INSNS {
+            if emitted.len() + 30 > MAX_BLOCK_MIPS_INSNS {
                 break;
             }
             let handled = match op >> 11 {
-                // Format 1: LSL / LSR / ASR imm5 (only non-zero immediate or LSL #0)
+                // Format 1: LSL / LSR / ASR imm5 (non-zero immediate or LSL #0)
                 0b00000..=0b00010 => {
                     let stype = (op >> 11) & 3;
                     let sa = ((op >> 6) & 0x1F) as u32;
@@ -190,12 +267,29 @@ impl MipsDynarec {
                         let rs = (((op >> 3) & 7) as i16) * 4;
                         emitted.push(mips_lw(T0, rs, A0));
                         match stype {
-                            0 => emitted.push(mips_sll(T2, T0, sa)),
-                            1 => emitted.push(mips_srl(T2, T0, sa)),
-                            _ => emitted.push(mips_sra(T2, T0, sa)),
+                            0 => {
+                                emitted.push(mips_sll(T2, T0, sa));
+                                emitted.push(mips_sw(T2, rd, A0));
+                                if sa == 0 {
+                                    Self::emit_update_nz(&mut emitted, T2);
+                                } else {
+                                    emitted.push(mips_srl(T3, T0, 32 - sa));
+                                    Self::emit_update_nzc(&mut emitted, T2, T3);
+                                }
+                            }
+                            1 => {
+                                emitted.push(mips_srl(T2, T0, sa));
+                                emitted.push(mips_sw(T2, rd, A0));
+                                emitted.push(mips_srl(T3, T0, sa - 1));
+                                Self::emit_update_nzc(&mut emitted, T2, T3);
+                            }
+                            _ => {
+                                emitted.push(mips_sra(T2, T0, sa));
+                                emitted.push(mips_sw(T2, rd, A0));
+                                emitted.push(mips_srl(T3, T0, sa - 1));
+                                Self::emit_update_nzc(&mut emitted, T2, T3);
+                            }
                         }
-                        emitted.push(mips_sw(T2, rd, A0));
-                        Self::emit_update_nz(&mut emitted, T2);
                         true
                     }
                 }
@@ -208,27 +302,23 @@ impl MipsDynarec {
                     let rd = ((op & 7) as i16) * 4;
                     emitted.push(mips_lw(T0, rs, A0));
                     if imm {
-                        let delta = if sub {
-                            -(rn_or_imm as i16)
-                        } else {
-                            rn_or_imm as i16
-                        };
-                        emitted.push(mips_addiu(T2, T0, delta));
+                        emitted.push(mips_ori(T1, ZERO, rn_or_imm as u16));
                     } else {
                         emitted.push(mips_lw(T1, (rn_or_imm as i16) * 4, A0));
-                        emitted.push(if sub {
-                            mips_subu(T2, T0, T1)
-                        } else {
-                            mips_addu(T2, T0, T1)
-                        });
                     }
-                    emitted.push(mips_sw(T2, rd, A0));
-                    Self::emit_update_nz(&mut emitted, T2);
+                    if sub {
+                        emitted.push(mips_subu(T2, T0, T1));
+                        emitted.push(mips_sw(T2, rd, A0));
+                        Self::emit_update_nzcv_sub(&mut emitted);
+                    } else {
+                        emitted.push(mips_addu(T2, T0, T1));
+                        emitted.push(mips_sw(T2, rd, A0));
+                        Self::emit_update_nzcv_add(&mut emitted);
+                    }
                     true
                 }
                 // Format 3: MOV / ADD / SUB imm8
                 0b00100 => {
-                    // MOV Rd, #imm8
                     let rd = (((op >> 8) & 7) as i16) * 4;
                     let imm = op & 0xFF;
                     emitted.push(mips_ori(T2, ZERO, imm));
@@ -237,23 +327,23 @@ impl MipsDynarec {
                     true
                 }
                 0b00110 => {
-                    // ADD Rd, #imm8
                     let rd = (((op >> 8) & 7) as i16) * 4;
-                    let imm = (op & 0xFF) as i16;
+                    let imm = op & 0xFF;
                     emitted.push(mips_lw(T0, rd, A0));
-                    emitted.push(mips_addiu(T2, T0, imm));
+                    emitted.push(mips_ori(T1, ZERO, imm));
+                    emitted.push(mips_addu(T2, T0, T1));
                     emitted.push(mips_sw(T2, rd, A0));
-                    Self::emit_update_nz(&mut emitted, T2);
+                    Self::emit_update_nzcv_add(&mut emitted);
                     true
                 }
                 0b00111 => {
-                    // SUB Rd, #imm8
                     let rd = (((op >> 8) & 7) as i16) * 4;
-                    let imm = -((op & 0xFF) as i16);
+                    let imm = op & 0xFF;
                     emitted.push(mips_lw(T0, rd, A0));
-                    emitted.push(mips_addiu(T2, T0, imm));
+                    emitted.push(mips_ori(T1, ZERO, imm));
+                    emitted.push(mips_subu(T2, T0, T1));
                     emitted.push(mips_sw(T2, rd, A0));
-                    Self::emit_update_nz(&mut emitted, T2);
+                    Self::emit_update_nzcv_sub(&mut emitted);
                     true
                 }
                 // Format 4 subset: AND, EOR, ORR, BIC, MVN
@@ -319,6 +409,18 @@ impl MipsDynarec {
         emitted.push(mips_nop());
 
         let word_len = emitted.len();
+        if word_len > self.capacity_words {
+            return None;
+        }
+        // Flush code cache cleanly before exceeding fixed byte budget (prevents reallocation/OOM)
+        let aligned_len = (self.code_buf.len() + 15) & !15;
+        if aligned_len + word_len > self.capacity_words {
+            self.invalidate_all();
+        }
+        while (self.code_buf.len() & 15) != 0 {
+            self.code_buf.push(mips_nop());
+        }
+        let start_offset = self.code_buf.len();
         self.code_buf.extend_from_slice(&emitted);
 
         let block = CompiledBlock {
@@ -423,6 +525,7 @@ impl MipsDynarec {
                     0x25 => regs[rd] = regs[rs] | regs[rt],
                     0x26 => regs[rd] = regs[rs] ^ regs[rt],
                     0x27 => regs[rd] = !(regs[rs] | regs[rt]),
+                    0x2B => regs[rd] = u32::from(regs[rs] < regs[rt]),
                     _ => panic!("unexpected MIPS R-type funct {funct:#x}"),
                 },
                 0x09 => regs[rt] = regs[rs].wrapping_add(simm),
@@ -468,5 +571,58 @@ mod tests {
         assert_eq!(ctx.r[2], 35);
         assert_eq!(ctx.r[3], 100);
         assert_eq!(ctx.r[15], 0x0800_100A);
+    }
+
+    #[test]
+    fn dynarec_matches_arm7tdmi_carry_and_overflow_flags_and_bounds_code_cache() {
+        use crate::gba::arm7tdmi::{Arm7Tdmi, FLAG_C, FLAG_N, FLAG_T, FLAG_V, FLAG_Z};
+        use crate::gba::bus::{GbaBus, RomBacking};
+
+        // SUB r0, #1 when r0 == 0x8000_0000 sets C=1 (no borrow) and V=1 (signed underflow), N=0, Z=0
+        // followed by MOV r1, #5 (leaves C=1, V=1 untouched)
+        let thumb: [u16; 2] = [0x3801, 0x2105];
+        let mut rom = alloc::vec![0u8; 0x100];
+        for (i, w) in thumb.iter().enumerate() {
+            rom[i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
+        }
+
+        // Reference ARM7TDMI execution
+        let mut bus = GbaBus::new(RomBacking::InMemory(rom));
+        let mut cpu = Arm7Tdmi::new();
+        cpu.reset_skip_bios();
+        cpu.ctx.cpsr |= FLAG_T;
+        cpu.ctx.r[0] = 0x8000_0000;
+        cpu.step(&mut bus);
+        cpu.step(&mut bus);
+        let expected_flags = cpu.ctx.cpsr & (FLAG_N | FLAG_Z | FLAG_C | FLAG_V);
+
+        // Dynarec execution (if compiled, flags MUST match ARM7TDMI bit-for-bit!)
+        let mut jit = MipsDynarec::new(2048);
+        if let Some(blk) = jit.compile_thumb_block(0x0800_0000, &thumb) {
+            let mut ctx = CpuContext::default();
+            ctx.cpsr |= FLAG_T;
+            ctx.r[0] = 0x8000_0000;
+            let code = jit.block_code(&blk).to_vec();
+            MipsDynarec::verify_execute_mips_block(&code, &mut ctx);
+            assert_eq!(ctx.r[0], cpu.ctx.r[0]);
+            assert_eq!(ctx.r[1], cpu.ctx.r[1]);
+            assert_eq!(
+                ctx.cpsr & (FLAG_N | FLAG_Z | FLAG_C | FLAG_V),
+                expected_flags,
+                "MIPS dynarec CPSR NZCV diverged from ARM7TDMI"
+            );
+        }
+
+        // Verify code buffer never exceeds its configured byte budget
+        let mut small_jit = MipsDynarec::new(1024);
+        let mov_pair: [u16; 2] = [0x2001, 0x2102];
+        for i in 0..64u32 {
+            let _ = small_jit.compile_thumb_block(0x0800_0000 + i * 4, &mov_pair);
+        }
+        assert!(
+            small_jit.code_bytes_used() <= 1024,
+            "dynarec exceeded capacity: {}",
+            small_jit.code_bytes_used()
+        );
     }
 }

@@ -90,15 +90,19 @@ pub struct PpuFrameSnapshot {
 }
 
 impl PpuFrameSnapshot {
+    /// Allocates directly on the heap without staging ~110 KB on the PSP thread stack.
     pub fn boxed_new() -> Box<Self> {
-        Box::new(Self {
-            vram: [0; VRAM_SIZE],
-            pram: [0; PRAM_SIZE],
-            oam: [0; OAM_SIZE],
-            lines: [ScanlineRegs::default(); GBA_HEIGHT],
-            dirty_vram_mask: 0x00FF_FFFF,
-            wide_mode: 0,
-        })
+        let layout = alloc::alloc::Layout::new::<Self>();
+        let raw = unsafe { alloc::alloc::alloc_zeroed(layout) as *mut Self };
+        if raw.is_null() {
+            alloc::alloc::handle_alloc_error(layout);
+        }
+        unsafe {
+            (*raw).lines.fill(ScanlineRegs::default());
+            (*raw).dirty_vram_mask = 0x00FF_FFFF;
+            (*raw).wide_mode = 0;
+            Box::from_raw(raw)
+        }
     }
 }
 

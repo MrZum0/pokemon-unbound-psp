@@ -73,7 +73,8 @@ jobs:
 
           ./target/x86_64-apple-darwin/release/unbound-psp-builder export-icon --icns --out "$APP/Contents/Resources/AppIcon.icns"
 
-          cat > "$APP/Contents/Info.plist" << 'EOF'
+          VERSION="${GITHUB_REF_NAME#v}"
+          cat > "$APP/Contents/Info.plist" << EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -85,9 +86,9 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>io.github.mrzum0.pokemon-unbound-psp-builder</string>
             <key>CFBundleVersion</key>
-            <string>0.1.0</string>
+            <string>${VERSION}</string>
             <key>CFBundleShortVersionString</key>
-            <string>0.1.0</string>
+            <string>${VERSION}</string>
             <key>CFBundleExecutable</key>
             <string>unbound-psp-builder</string>
             <key>CFBundleIconFile</key>
@@ -259,6 +260,8 @@ jobs:
             - **Linux (64-bit):** `Pokemon-Unbound-PSP-Builder-Linux-x86_64.AppImage` (`chmod +x` and run) or `Pokemon-Unbound-PSP-Builder-Linux-x86_64.tar.gz`
             - **Standalone PSP Runtime (for CLI/advanced users):** `unbound-psp-runtime-EBOOT.PBP`
 
-            ### Highlights
-            - **Native PSP Button Prompts (`✕` / `○`):** Automatically replaces FireRed/Unbound's `gKeypadIconTiles` `A`/`B` button icons and safe same-length Gen 3 text prompts with PSP `✕`/`○` prompts, plus live `✕`/`○` icon swapping when toggling Swap `✕`/`○` in the in-game PSP settings overlay.
-            - **Full PSP Hardware Utilization (`AndrewAltimit/rust-psp v1.1.2`):** Overlapped 3-stage pipeline across Allegrex (+ VFPU `lv.q`/`sv.q` memcpy, 16 KB Scratchpad SRAM, MIPS JIT dynarec), Media Engine (+ mcidclan MIST DMACPLUS injection, VME 4-PE audio mixer, PPSSPP fallback), and Graphics Engine (+ 4 MB EDRAM unlock on PSP-2000+, double-buffered display lists, swizzled `PSM_5551` textures, non-indexed `GU_SPRITES`), plus 64 MB RAM full-ROM preload (`MEMSIZE=1`) / PSP-1000 16 KB LRU cache, hardware PSP RTC, and 3 atomic `.sav` slots.
+            ### Highlights & Fixes in ${{ github.ref_name }}
+            - **Fixed `out of memory` on Launch (PSP & PPSSPP):** Switched the shipping `EBOOT.PBP` from kernel-partition heap allocation (~512 KB limit) to standard user-mode `SceKernelPrimaryUserPartition` (up to 52 MB with `MEMSIZE=1` on PSP-2000/3000/Go/Street & PPSSPP), with fallible `try_reserve_exact` full-ROM loading and a single-slab adaptive LRU ROM cache for 32 MB PSP-1000 systems.
+            - **Fixed PSP GE 2D Vertex Stride & Stack Safety:** Corrected `SpriteVert2D` to the exact 10-byte hardware stride expected by `GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_TRANSFORM_2D`, removed ~200 KB of stack allocations from `GbaBus`/`PpuFrameSnapshot`, and removed unsafe weak `KUBridge` calls.
+            - **GBA BIOS HLE & MIPS Dynarec Parity:** Fixed `SWI 0x04/0x05` (`IntrWait`/`VBlankIntrWait`) across non-VBlank IRQs, converted `LZ77`/`RL` decompression to zero-allocation streaming, added `SWI 0x1F` (`MidiKey2Freq`) for Pokémon's M4A music driver, and added exact `N/Z/C/V` flag updates + bounded cache flushing to the MIPS Allegrex JIT.
+            - **Native PSP Button Prompts (`✕` / `○`):** Automatically replaces FireRed/Unbound's `gKeypadIconTiles` `A`/`B` button icons and safe same-length Gen 3 text prompts with PSP `✕`/`○` prompts, plus live `✕`/`○` icon swapping when toggling Swap `✕`/`○` in the in-game PSP settings overlay (`SELECT + △`).

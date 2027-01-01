@@ -130,6 +130,22 @@ impl GbaSystem {
                 }
             }
 
+            if self.bus.intr_wait_mask != 0 && (self.cpu.ctx.cpsr & 0x1F) != arm7tdmi::MODE_IRQ {
+                let bios_if = self.bus.read16(0x0300_7FF8);
+                if (bios_if & self.bus.intr_wait_mask) != 0 {
+                    self.bus
+                        .write16(0x0300_7FF8, bios_if & !self.bus.intr_wait_mask);
+                    self.bus.intr_wait_mask = 0;
+                    self.bus.halted = false;
+                } else {
+                    self.bus.halted = true;
+                    let rem = target_cycles - ran;
+                    self.bus.step_timers(rem);
+                    self.bus.apu.step_cycles(rem);
+                    break;
+                }
+            }
+
             // Native MIPS Allegrex JIT fast path for hot ROM Thumb ALU basic blocks on PSP hardware
             #[cfg(target_os = "psp")]
             if self.dynarec_enabled

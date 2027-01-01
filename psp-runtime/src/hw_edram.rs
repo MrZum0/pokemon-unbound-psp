@@ -1,6 +1,6 @@
-//! 4 MB EDRAM unlock on PSP-2000/3000/Go/Street (with automatic 2 MB fallback on PSP-1000).
+//! Adaptive 4 MB / 2 MB EDRAM layout detector for PSP-1000/2000/3000/Go/Street & PPSSPP.
 //!
-//! Hardware unlock technique credited to mcidclan (MIT License):
+//! Hardware 4 MB unlock technique credited to mcidclan (MIT License):
 //! https://github.com/mcidclan/psp-undocumented-sorcery/tree/main/edram-0x400000
 //! NID 0xD8633888 (`sceGeEdramSetSize`) in `sceGe_driver`.
 
@@ -8,6 +8,8 @@ use psp::sys;
 
 pub const EDRAM_2MB: u32 = 0x0020_0000;
 pub const EDRAM_4MB: u32 = 0x0040_0000;
+
+#[cfg(feature = "kernel-hw")]
 const NID_SCE_GE_EDRAM_SET_SIZE: u32 = 0xD863_3888;
 
 #[derive(Clone, Copy)]
@@ -22,12 +24,19 @@ pub struct EdramLayout {
     pub tex_buf1_off: u32,
 }
 
-/// Probes PSP model via `kuKernelGetModel()` and attempts to unlock 4 MB EDRAM on PSP-2000+.
-/// Falls back cleanly to standard 2 MB EDRAM on PSP-1000 or PPSSPP.
+/// Probes available EDRAM size safely in user mode (and optionally invokes `sceGeEdramSetSize`
+/// in `kernel-hw` builds). Automatically uses the upper/lower 4 MB split when 4 MB EDRAM is
+/// available (PSP-2000+ with CFW/unlock) and the compact non-overlapping 2 MB layout otherwise.
 pub fn init_edram(request_4mb: bool) -> EdramLayout {
-    let model = unsafe { sys::kubridge::kuKernelGetModel() };
-    let mut unlocked_4mb = false;
+    // Infer 64MB Slim+ (model >= 1) safely from user memory size without calling weak KUBridge stubs
+    let total_user_free = unsafe { sys::sceKernelTotalFreeMemSize() } as usize;
+    let model = if total_user_free > 26 * 1024 * 1024 {
+        1
+    } else {
+        0
+    };
 
+    #[cfg(feature = "kernel-hw")]
     if request_4mb && model >= 1 {
         unsafe {
             if let Some(fn_ptr) = psp::hook::find_function(
@@ -37,23 +46,17 @@ pub fn init_edram(request_4mb: bool) -> EdramLayout {
             ) {
                 let set_edram_size: unsafe extern "C" fn(u32) -> i32 =
                     core::mem::transmute(fn_ptr as usize);
-                if set_edram_size(EDRAM_4MB) >= 0 {
-                    let reported = sys::sceGeEdramGetSize();
-                    if reported >= EDRAM_4MB {
-                        unlocked_4mb = true;
-                    }
-                }
+                let _ = set_edram_size(EDRAM_4MB);
             }
         }
     }
+    let _ = request_4mb;
 
     let total_bytes = unsafe { sys::sceGeEdramGetSize() }.max(EDRAM_2MB);
+    let unlocked_4mb = request_4mb && total_bytes >= EDRAM_4MB;
 
     // Framebuffer size (512 * 272 * 4 bytes PSM8888 = 0x88000 = 544 KB each)
-    // On 4 MB EDRAM (PSP-2000+), we place double framebuffers in the upper 2 MB bank
-    // (0x200000..0x398000) and dedicate the entire lower 2 MB to double-buffered swizzled
-    // GBA textures + overlay + sprite atlas cache!
-    if unlocked_4mb && total_bytes >= EDRAM_4MB {
+    if unlocked_4mb {
         EdramLayout {
             psp_model: model,
             total_bytes,
@@ -62,12 +65,12 @@ pub fn init_edram(request_4mb: bool) -> EdramLayout {
             draw_buf1_off: 0x0028_8000,
             depth_buf_off: 0x0031_0000,
             tex_buf0_off: 0x0000_0000, // 512x256x2 = 256 KB swizzled front texture
-            tex_buf1_off: 0x0004_0000, // 512x256x2 = 256 KB swizzled back texture (ping-pong)
+            tex_buf1_off: 0x0004_0000, // 512x256x2 = 256 KB swizzled back texture
         }
     } else {
-        // Standard 2 MB layout (PSP-1000 / PPSSPP):
-        // 0x000000..0x088000 draw0, 0x088000..0x110000 draw1, 0x110000..0x154000 depth (PSM4444),
-        // 0x160000..0x1A0000 tex0 (256KB), 0x1A0000..0x1E0000 tex1 (256KB)
+        // Non-overlapping 2 MB layout (PSP-1000 / standard user-mode / PPSSPP):
+        // 0x000000..0x088000 draw0, 0x088000..0x110000 draw1, 0x110000..0x154000 depth,
+        // 0x160000..0x1A0000 tex0 (256 KB), 0x1A0000..0x1E0000 tex1 (256 KB)
         EdramLayout {
             psp_model: model,
             total_bytes,

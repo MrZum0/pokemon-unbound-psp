@@ -1,16 +1,17 @@
 //! Adaptive PSP-2000+ (64 MB RAM) vs PSP-1000 (32 MB RAM) UNBOUND.PAK loader.
 //!
-//! When `MEMSIZE=1` in PARAM.SFO unlocks 64 MB main RAM on PSP-2000/3000/Go/Street,
-//! the entire 32 MB Pokemon Unbound ROM is loaded directly into main RAM for zero-stutter
-//! execution. On PSP-1000 (32 MB total RAM), falls back to a 16 KB LRU Memory Stick page cache.
+//! Uses fallible `try_reserve_exact` allocations in User Partition 2 (`SceKernelPrimaryUserPartition`)
+//! so the runtime never triggers Rust's OOM abort handler. When `MEMSIZE=1` unlocks 64 MB RAM
+//! on PSP-2000/3000/Go/Street or PPSSPP, the full 32 MB Pokemon Unbound ROM is loaded directly
+//! into RAM for zero-stutter execution; on 32 MB PSP-1000 systems, falls back cleanly to a
+//! single-slab adaptive 16 KB LRU Memory Stick page cache.
 
 use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use psp::sys::{self, IoOpenFlags, IoWhence, SceUid};
 use unbound_core::gba::bus::{ROM_PAGE_SIZE, RomBacking, RomPageCache, RomPageReader};
-use unbound_core::pak::{BlockHint, PakHeader, extract_pak_hints, parse_pak_header};
+use unbound_core::pak::{BlockHint, PakHeader, parse_pak_header};
 
 pub const PAK_FILE_PATH: &str = "UNBOUND.PAK\0";
 
@@ -51,6 +52,41 @@ pub struct LoadedUnboundPak {
     pub hints: Vec<BlockHint>,
     pub rom: RomBacking,
     pub resident_in_ram: bool,
+    pub lru_cache_kb: usize,
+    pub detected_free_kb: usize,
+}
+
+fn read_hints(fd: SceUid, header: &PakHeader) -> Vec<BlockHint> {
+    let count = (header.hint_count as usize).min(4096);
+    let byte_len = count * 8;
+    if byte_len == 0 {
+        return Vec::new();
+    }
+
+    let mut raw = Vec::new();
+    if raw.try_reserve_exact(byte_len).is_err() {
+        return Vec::new();
+    }
+    raw.resize(byte_len, 0);
+
+    let got = unsafe {
+        sys::sceIoLseek(fd, header.hints_offset as i64, IoWhence::Set);
+        sys::sceIoRead(fd, raw.as_mut_ptr() as *mut c_void, byte_len as u32)
+    };
+    if got < byte_len as i32 {
+        return Vec::new();
+    }
+
+    let mut hints = Vec::new();
+    if hints.try_reserve_exact(count).is_err() {
+        return Vec::new();
+    }
+    for chunk in raw.chunks_exact(8) {
+        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let flags = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        hints.push(BlockHint { addr, flags });
+    }
+    hints
 }
 
 pub fn load_unbound_pak() -> Result<LoadedUnboundPak, &'static str> {
@@ -71,68 +107,90 @@ pub fn load_unbound_pak() -> Result<LoadedUnboundPak, &'static str> {
         "Invalid UNBOUND.PAK header or checksum"
     })?;
 
-    // Read pre-analyzed ARM/Thumb block hints
-    let hints_byte_len = (header.hint_count as usize) * 8;
-    let mut hints = Vec::new();
-    if hints_byte_len > 0 {
-        let mut full_prefix = vec![0u8; (header.hints_offset as usize) + hints_byte_len];
-        full_prefix[..128].copy_from_slice(&hdr_buf);
-        unsafe {
-            sys::sceIoLseek(fd, header.hints_offset as i64, IoWhence::Set);
-            sys::sceIoRead(
-                fd,
-                full_prefix[header.hints_offset as usize..].as_mut_ptr() as *mut c_void,
-                hints_byte_len as u32,
-            );
-        }
-        if let Ok(parsed) = extract_pak_hints(&full_prefix, &header) {
-            hints = parsed;
-        }
-    }
+    // Read pre-analyzed ARM/Thumb block hints (initializes rust-psp's 8 MB user arena if needed)
+    let hints = read_hints(fd, &header);
 
-    // Decide between Full-RAM preload (PSP-2000+ 64MB) vs 16KB LRU Page Cache (PSP-1000 32MB)
+    // Measure largest contiguous free block remaining in User Partition 2 AFTER arena init
     let free_mem = unsafe { sys::sceKernelMaxFreeMemSize() } as usize;
     let rom_size = header.rom_size as usize;
-    let need_for_ram = rom_size + 6 * 1024 * 1024; // Keep 6MB headroom for EWRAM/JIT/ME/heap
+    // Keep at least 4 MB headroom outside the already-reserved 8 MB arena for ME/PPU/EWRAM/OS
+    let need_for_ram = rom_size.saturating_add(4 * 1024 * 1024);
 
     if free_mem >= need_for_ram {
-        let mut rom_vec = vec![0u8; rom_size];
-        unsafe {
-            sys::sceIoLseek(fd, header.rom_offset as i64, IoWhence::Set);
-            let mut read_total = 0usize;
-            while read_total < rom_size {
-                let chunk = (rom_size - read_total).min(256 * 1024);
-                let got = sys::sceIoRead(
-                    fd,
-                    rom_vec[read_total..].as_mut_ptr() as *mut c_void,
-                    chunk as u32,
-                );
-                if got <= 0 {
-                    break;
+        let mut rom_vec = Vec::new();
+        if rom_vec.try_reserve_exact(rom_size).is_ok() {
+            rom_vec.resize(rom_size, 0);
+            unsafe {
+                sys::sceIoLseek(fd, header.rom_offset as i64, IoWhence::Set);
+                let mut read_total = 0usize;
+                while read_total < rom_size {
+                    let chunk = (rom_size - read_total).min(256 * 1024);
+                    let got = sys::sceIoRead(
+                        fd,
+                        rom_vec[read_total..].as_mut_ptr() as *mut c_void,
+                        chunk as u32,
+                    );
+                    if got <= 0 {
+                        break;
+                    }
+                    read_total += got as usize;
                 }
-                read_total += got as usize;
+                sys::sceIoClose(fd);
             }
-            sys::sceIoClose(fd);
+            return Ok(LoadedUnboundPak {
+                header,
+                hints,
+                rom: RomBacking::InMemory(rom_vec),
+                resident_in_ram: true,
+                lru_cache_kb: 0,
+                detected_free_kb: free_mem / 1024,
+            });
         }
-        Ok(LoadedUnboundPak {
-            header,
-            hints,
-            rom: RomBacking::InMemory(rom_vec),
-            resident_in_ram: true,
-        })
-    } else {
-        // PSP-1000 mode: dedicate 8 MB (512 x 16KB pages) to LRU ROM streaming cache
-        let cache_slots = (8 * 1024 * 1024) / ROM_PAGE_SIZE;
-        let reader = PspIoRomReader {
-            fd,
+    }
+
+    // PSP-1000 / 32 MB RAM mode: adaptively allocate a single flat contiguous LRU ROM cache slab
+    // (trying 6 MB -> 4 MB -> 2 MB -> 1 MB -> 512 KB via fallible allocation, never aborting!)
+    let mut reader = Some(Box::new(PspIoRomReader {
+        fd,
+        rom_offset: header.rom_offset as usize,
+        rom_len: rom_size,
+    }));
+
+    const CANDIDATE_SLAB_BYTES: [usize; 5] = [
+        6 * 1024 * 1024,
+        4 * 1024 * 1024,
+        2 * 1024 * 1024,
+        1024 * 1024,
+        512 * 1024,
+    ];
+
+    for &slab_bytes in &CANDIDATE_SLAB_BYTES {
+        if free_mem < slab_bytes + 2 * 1024 * 1024 && slab_bytes > 512 * 1024 {
+            continue;
+        }
+        let slots = slab_bytes / ROM_PAGE_SIZE;
+        let boxed_reader = reader.take().unwrap();
+        if let Some(cache) = RomPageCache::try_new(boxed_reader, slots) {
+            return Ok(LoadedUnboundPak {
+                header,
+                hints,
+                rom: RomBacking::PagedCache(cache),
+                resident_in_ram: false,
+                lru_cache_kb: slab_bytes / 1024,
+                detected_free_kb: free_mem / 1024,
+            });
+        }
+        // Re-open fd if allocation failed (Box<PspIoRomReader> was dropped cleanly)
+        let new_fd = unsafe { sys::sceIoOpen(PAK_FILE_PATH.as_ptr(), IoOpenFlags::RD_ONLY, 0o777) };
+        if new_fd.0 < 0 {
+            return Err("Failed to reopen UNBOUND.PAK during cache fallback");
+        }
+        reader = Some(Box::new(PspIoRomReader {
+            fd: new_fd,
             rom_offset: header.rom_offset as usize,
             rom_len: rom_size,
-        };
-        Ok(LoadedUnboundPak {
-            header,
-            hints,
-            rom: RomBacking::PagedCache(RomPageCache::new(Box::new(reader), cache_slots)),
-            resident_in_ram: false,
-        })
+        }));
     }
+
+    Err("Insufficient free PSP user memory to initialize ROM cache")
 }

@@ -1,10 +1,11 @@
-//! Double-Buffered GE Display List Renderer with Swizzled PSM_5551 Textures,
-//! 64-byte Vertical Cache-Strip Non-Indexed `GU_SPRITES` Blitting, and Settings/Telemetry HUD.
+//! Double-Buffered GE Display List Renderer with Swizzled PSM_5551 Textures
+//! and 64-byte Vertical Cache-Strip Non-Indexed `GU_SPRITES` Blitting.
 //!
 //! Techniques applied from Hrydgard & TheMrIron2's PSP Survival Guide:
 //! - Double-buffered command lists (Allegrex builds list N+1 while GE draws list N)
 //! - Always swizzled 16-bit textures (`PSM_5551` matching GBA native BGR555)
 //! - Non-indexed `GU_SPRITES` vertical 64-byte slices for peak GE texture-cache hit rate
+//! - Exact 10-byte `GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_TRANSFORM_2D` vertex layout
 //! - Zero `f64` math (strictly `f32` and integer screen coordinates)
 
 use crate::hw_edram::EdramLayout;
@@ -20,11 +21,13 @@ use psp::{Align16, BUF_WIDTH, SCREEN_HEIGHT, SCREEN_WIDTH};
 use unbound_core::config::DisplayMode;
 use unbound_core::gba::ppu::{GBA_HEIGHT, GBA_WIDTH, WIDE_TEX_WIDTH, WIDE_WIDTH};
 
-// Double-buffered 64KB GE command lists (16-byte aligned)
-static mut LIST_A: Align16<[u32; 16384]> = Align16([0; 16384]);
-static mut LIST_B: Align16<[u32; 16384]> = Align16([0; 16384]);
+// Double-buffered 16 KB GE command lists (16-byte aligned; 2D sprite blits use <512 bytes/frame)
+static mut LIST_A: Align16<[u32; 4096]> = Align16([0; 4096]);
+static mut LIST_B: Align16<[u32; 4096]> = Align16([0; 4096]);
 
-#[repr(C, align(4))]
+/// Exact PSP GE hardware vertex layout for `TEXTURE_16BIT | VERTEX_16BIT | TRANSFORM_2D`:
+/// 2 x i16 UV (4 bytes) + 3 x i16 XYZ (6 bytes) = 10 bytes, 2-byte aligned (NO tail padding!).
+#[repr(C, align(2))]
 #[derive(Clone, Copy)]
 struct SpriteVert2D {
     u: i16,
@@ -32,8 +35,9 @@ struct SpriteVert2D {
     x: i16,
     y: i16,
     z: i16,
-    _pad: i16,
 }
+
+const _: () = assert!(core::mem::size_of::<SpriteVert2D>() == 10);
 
 const VERT_TYPE_2D: VertexType = VertexType::from_bits_truncate(
     VertexType::TEXTURE_16BIT.bits()
@@ -87,6 +91,13 @@ impl GeRenderer {
         }
     }
 
+    /// Re-enables GE display output after leaving the debug-text settings overlay.
+    pub fn restore_display(&mut self) {
+        unsafe {
+            sys::sceGuDisplay(true);
+        }
+    }
+
     /// Uploads swizzled 16-bit texture to the back VRAM slot (using VFPU quad-word copy)
     /// and submits a double-buffered GE command list using 64-byte vertical texture strips.
     pub fn present_frame(&mut self, swizzled_tex: &[u16], mode: DisplayMode, bilinear: bool) {
@@ -96,15 +107,16 @@ impl GeRenderer {
             self.layout.tex_buf1_off
         };
         let tex_vram_ptr = unsafe { self.vram_base.add(tex_off as usize) };
+        let tex_byte_len = swizzled_tex.len() * 2;
 
-        // Copy swizzled texture directly into EDRAM texture cache using VFPU lv.q/sv.q
+        // Copy swizzled texture directly into EDRAM using VFPU lv.q/sv.q and flush only that range
         unsafe {
             memcpy_vfpu(
                 tex_vram_ptr,
                 swizzled_tex.as_ptr() as *const u8,
-                swizzled_tex.len() * 2,
+                tex_byte_len,
             );
-            sys::sceKernelDcacheWritebackInvalidateAll();
+            sys::sceKernelDcacheWritebackRange(tex_vram_ptr as *const c_void, tex_byte_len as u32);
         }
 
         let list_ptr = unsafe {
@@ -129,7 +141,6 @@ impl GeRenderer {
         };
 
         unsafe {
-            // Sync previous GE list before flipping to avoid tearing while keeping CPU/GE overlapped
             sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
 
             sys::sceGuStart(GuContextType::Direct, list_ptr);
@@ -149,7 +160,6 @@ impl GeRenderer {
             sys::sceGuTexFilter(min_filter, mag_filter);
 
             // Split screen into 32-pixel (64-byte) vertical texture-cache-friendly strips
-            // (non-indexed GU_SPRITES avoids PSP index-buffer penalty per PSP Survival Guide!)
             const STRIP_W: i16 = 32;
             let num_strips = ((src_w + STRIP_W - 1) / STRIP_W) as usize;
             let verts =
@@ -168,7 +178,6 @@ impl GeRenderer {
                     x: x0,
                     y: dst_y0,
                     z: 0,
-                    _pad: 0,
                 };
                 *verts.add(s * 2 + 1) = SpriteVert2D {
                     u: u1,
@@ -176,7 +185,6 @@ impl GeRenderer {
                     x: x1,
                     y: dst_y0 + dst_h,
                     z: 0,
-                    _pad: 0,
                 };
             }
 

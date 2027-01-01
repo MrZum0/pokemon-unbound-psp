@@ -196,6 +196,50 @@ pub fn bios_sin_cos_q8(angle_u16: u16) -> (i32, i32) {
     )
 }
 
+/// GBA BIOS SWI 0x1F (`MidiKey2Freq`) used by Pokemon FireRed/Unbound's M4A music driver.
+/// Computes `base_freq / 2^((180 - mk - fp / 256) / 12)` in pure integer arithmetic (zero f64).
+pub fn swi_midi_key_to_freq(base_freq: u32, mk: u8, fp: u8) -> u32 {
+    // 2^(-k/12) in Q16 fixed-point for k = 0..=12
+    const INV_SEMITONE_Q16: [u32; 13] = [
+        65536, 61858, 58386, 55109, 52016, 49097, 46341, 43740, 41285, 38968, 36781, 34716, 32768,
+    ];
+    let key_q8 = ((mk as i32) << 8) + (fp as i32);
+    let diff_q8 = (180 << 8) - key_q8;
+    if diff_q8 == 0 {
+        return base_freq;
+    }
+    if diff_q8 > 0 {
+        let total_semis = diff_q8 >> 8;
+        let frac = (diff_q8 & 0xFF) as u32;
+        let octaves = (total_semis / 12) as u32;
+        let semi = (total_semis % 12) as usize;
+        let scale0 = INV_SEMITONE_Q16[semi];
+        let scale1 = INV_SEMITONE_Q16[semi + 1];
+        let scale_q16 = scale0 - (((scale0 - scale1) * frac) >> 8);
+        let scaled = ((base_freq as u64) * (scale_q16 as u64)) >> 16;
+        if octaves >= 32 {
+            0
+        } else {
+            (scaled >> octaves) as u32
+        }
+    } else {
+        // Above note 180: scale upward by 2^(|diff|/12)
+        let pos_q8 = -diff_q8;
+        let total_semis = pos_q8 >> 8;
+        let frac = (pos_q8 & 0xFF) as u32;
+        let octaves = (total_semis / 12) as u32;
+        let semi = (total_semis % 12) as usize;
+        let inv0 = INV_SEMITONE_Q16[semi];
+        let inv1 = INV_SEMITONE_Q16[semi + 1];
+        let inv_q16 = (inv0 - (((inv0 - inv1) * frac) >> 8)).max(1);
+        let scaled = ((base_freq as u64) << 16) / (inv_q16 as u64);
+        scaled
+            .checked_shl(octaves)
+            .unwrap_or(u32::MAX as u64)
+            .min(u32::MAX as u64) as u32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,5 +269,17 @@ mod tests {
         let written = rl_decompress_to_slice(&stream, &mut out).expect("decompress rl");
         assert_eq!(written, 6);
         assert_eq!(&out[..6], &[0x5A, 0x5A, 0x5A, 0x5A, 0x11, 0x22]);
+    }
+
+    #[test]
+    fn bios_midi_key_to_freq_scales_octaves_accurately() {
+        // At mk=180, fp=0, exponent is 0 -> returns base_freq unchanged
+        assert_eq!(swi_midi_key_to_freq(16_384_000, 180, 0), 16_384_000);
+        // Dropping 12 semitones (1 octave: mk=168) halves frequency
+        let half = swi_midi_key_to_freq(16_384_000, 168, 0);
+        assert!((half as i64 - 8_192_000).abs() <= 16, "got {half}");
+        // Dropping 24 semitones (2 octaves: mk=156) quarters frequency
+        let quarter = swi_midi_key_to_freq(16_384_000, 156, 0);
+        assert!((quarter as i64 - 4_096_000).abs() <= 16, "got {quarter}");
     }
 }

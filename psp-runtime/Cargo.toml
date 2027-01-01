@@ -1,14 +1,21 @@
 [package]
 name = "unbound-psp-runtime"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 authors = ["MrZum0"]
 repository = "https://github.com/MrZum0/pokemon-unbound-psp"
-description = "Native Sony PSP kernel-mode runtime for Pokemon Unbound using AndrewAltimit/rust-psp, Media Engine (MIST), VME DSP, 4MB EDRAM, GE double-lists, VFPU, and MIPS Allegrex dynarec"
+description = "Native Sony PSP Rust runtime for Pokemon Unbound using AndrewAltimit/rust-psp, VFPU, 16KB Scratchpad SRAM, GE double-buffered swizzled rendering, 64MB MEMSIZE=1 ROM residency, and MIPS Allegrex dynarec"
+
+[features]
+default = []
+# Optional kernel-mode build for experimental direct hardware register access (MIST/VME/4MB EDRAM).
+# Standard user-mode (default) uses SceKernelPrimaryUserPartition (up to 52 MB with MEMSIZE=1)
+# so 32 MB Pokemon Unbound ROMs load cleanly on all PSP models (1000/2000/3000/Go/Street) and PPSSPP.
+kernel-hw = ["psp/kernel"]
 
 [dependencies]
-psp = { git = "https://github.com/AndrewAltimit/rust-psp", tag = "v1.1.2", features = ["kernel"] }
+psp = { git = "https://github.com/AndrewAltimit/rust-psp", tag = "v1.1.2" }
 unbound-core = { path = "../crates/unbound-core", default-features = false }
 
 [profile.release]
