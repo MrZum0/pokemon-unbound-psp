@@ -151,41 +151,26 @@ const LAYER_BG0: u8 = 0;
 const LAYER_OBJ: u8 = 4;
 const LAYER_BD: u8 = 5;
 
-#[derive(Clone, Copy)]
-struct PixelSlot {
-    color: u16,
-    prio: u8,
-    layer: u8,
-    semi_transparent: bool,
-}
-
 #[inline(always)]
-fn layer_tie_rank(layer: u8) -> u8 {
-    match layer {
-        LAYER_OBJ => 0,
-        0 => 1,
-        1 => 2,
-        2 => 3,
-        3 => 4,
-        _ => 5,
+fn in_window_y(y: i32, winv: u16) -> bool {
+    let y1 = ((winv >> 8) & 0xFF) as i32;
+    let y2 = (winv & 0xFF) as i32;
+    if y1 <= y2 {
+        y >= y1 && y < y2
+    } else {
+        y >= y1 || y < y2
     }
 }
 
 #[inline(always)]
-fn push_layer(top: &mut PixelSlot, bot: &mut PixelSlot, cand: PixelSlot) {
-    let cand_rank = layer_tie_rank(cand.layer);
-    let top_rank = layer_tie_rank(top.layer);
-    let cand_beats_top = cand.prio < top.prio || (cand.prio == top.prio && cand_rank < top_rank);
-    if cand_beats_top {
-        *bot = *top;
-        *top = cand;
+fn fill_window_x(dst: &mut [u8; GBA_WIDTH], winh: u16, mask: u8) {
+    let x1 = (((winh >> 8) & 0xFF) as usize).min(GBA_WIDTH);
+    let x2 = ((winh & 0xFF) as usize).min(GBA_WIDTH);
+    if x1 <= x2 {
+        dst[x1..x2].fill(mask);
     } else {
-        let bot_rank = layer_tie_rank(bot.layer);
-        let cand_beats_bot =
-            cand.prio < bot.prio || (cand.prio == bot.prio && cand_rank < bot_rank);
-        if cand_beats_bot {
-            *bot = cand;
-        }
+        dst[x1..GBA_WIDTH].fill(mask);
+        dst[0..x2].fill(mask);
     }
 }
 
@@ -440,6 +425,7 @@ pub struct PpuScratch {
     obj_prio: [u8; GBA_WIDTH],
     obj_semi: [u8; GBA_WIDTH],
     obj_win: [u8; GBA_WIDTH],
+    win_mask_line: [u8; GBA_WIDTH],
 }
 
 const _PPU_SCRATCH_FITS_SRAM: () = assert!(core::mem::size_of::<PpuScratch>() + 64 <= 16 * 1024);
@@ -660,53 +646,102 @@ fn render_sprites_on_line(
                 tile_num + tile_y * 32
             };
 
-            for sx in start_x..end_x {
-                let ux = sx as usize;
-                if !is_win && sp.prio >= obj_prio[ux] {
-                    continue;
-                }
-                let local_x = sx - ox;
-                let u = if hflip { w - 1 - local_x } else { local_x } as usize;
-                let tile_x = u >> 3;
-                let px = u & 7;
-
-                let color = if is_8bpp {
-                    let t = row_tile_base + tile_x * 2;
-                    let addr = 0x10000 + ((t & 0x3FF) * 32 + py * 8 + px);
-                    if addr >= VRAM_SIZE {
-                        continue;
-                    }
-                    let idx = vram[addr] as usize;
-                    if idx == 0 {
-                        continue;
-                    }
-                    pal[256 + idx]
-                } else {
-                    let t = row_tile_base + tile_x;
-                    let addr = 0x10000 + ((t & 0x3FF) * 32 + py * 4 + (px >> 1));
-                    if addr >= VRAM_SIZE {
-                        continue;
-                    }
-                    let byte = vram[addr];
-                    let idx = if (px & 1) == 0 {
-                        byte & 0x0F
+            if !is_8bpp && !is_win {
+                // Fast 4bpp non-affine tile-word blitter (95% of Pokemon Unbound sprites!):
+                // skips fully transparent 8-pixel tile rows in a single word==0 check!
+                let sub_pal = &pal[pal_base..pal_base + 16];
+                let semi_u8 = u8::from(semi);
+                let mut sx = start_x;
+                while sx < end_x {
+                    let local_x = sx - ox;
+                    let u = if hflip { w - 1 - local_x } else { local_x } as usize;
+                    let tile_x = u >> 3;
+                    let px_start = u & 7;
+                    let run = if !hflip {
+                        (8 - px_start).min((end_x - sx) as usize)
                     } else {
-                        byte >> 4
-                    } as usize;
-                    if idx == 0 {
+                        (px_start + 1).min((end_x - sx) as usize)
+                    };
+
+                    let t = row_tile_base + tile_x;
+                    let row_addr = 0x10000 + ((t & 0x3FF) * 32 + py * 4);
+                    if row_addr + 4 <= VRAM_SIZE {
+                        let word = u32::from_le_bytes([
+                            vram[row_addr],
+                            vram[row_addr + 1],
+                            vram[row_addr + 2],
+                            vram[row_addr + 3],
+                        ]);
+                        if word != 0 {
+                            let ux0 = sx as usize;
+                            for k in 0..run {
+                                let ux = ux0 + k;
+                                if sp.prio < obj_prio[ux] {
+                                    let px = if !hflip { px_start + k } else { px_start - k };
+                                    let idx = ((word >> (px * 4)) & 0xF) as usize;
+                                    if idx != 0 {
+                                        obj_color[ux] = sub_pal[idx];
+                                        obj_prio[ux] = sp.prio;
+                                        obj_semi[ux] = semi_u8;
+                                        if semi {
+                                            any_semi = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    sx += run as i32;
+                }
+            } else {
+                for sx in start_x..end_x {
+                    let ux = sx as usize;
+                    if !is_win && sp.prio >= obj_prio[ux] {
                         continue;
                     }
-                    pal[pal_base + idx]
-                };
+                    let local_x = sx - ox;
+                    let u = if hflip { w - 1 - local_x } else { local_x } as usize;
+                    let tile_x = u >> 3;
+                    let px = u & 7;
 
-                if is_win {
-                    obj_win[ux] = 1;
-                } else {
-                    obj_color[ux] = color;
-                    obj_prio[ux] = sp.prio;
-                    obj_semi[ux] = u8::from(semi);
-                    if semi {
-                        any_semi = true;
+                    let color = if is_8bpp {
+                        let t = row_tile_base + tile_x * 2;
+                        let addr = 0x10000 + ((t & 0x3FF) * 32 + py * 8 + px);
+                        if addr >= VRAM_SIZE {
+                            continue;
+                        }
+                        let idx = vram[addr] as usize;
+                        if idx == 0 {
+                            continue;
+                        }
+                        pal[256 + idx]
+                    } else {
+                        let t = row_tile_base + tile_x;
+                        let addr = 0x10000 + ((t & 0x3FF) * 32 + py * 4 + (px >> 1));
+                        if addr >= VRAM_SIZE {
+                            continue;
+                        }
+                        let byte = vram[addr];
+                        let idx = if (px & 1) == 0 {
+                            byte & 0x0F
+                        } else {
+                            byte >> 4
+                        } as usize;
+                        if idx == 0 {
+                            continue;
+                        }
+                        pal[pal_base + idx]
+                    };
+
+                    if is_win {
+                        obj_win[ux] = 1;
+                    } else {
+                        obj_color[ux] = color;
+                        obj_prio[ux] = sp.prio;
+                        obj_semi[ux] = u8::from(semi);
+                        if semi {
+                            any_semi = true;
+                        }
                     }
                 }
             }
@@ -788,25 +823,6 @@ fn render_sprites_on_line(
     any_semi
 }
 
-#[inline(always)]
-fn in_window(x: i32, y: i32, winh: u16, winv: u16) -> bool {
-    let x1 = ((winh >> 8) & 0xFF) as i32;
-    let x2 = (winh & 0xFF) as i32;
-    let y1 = ((winv >> 8) & 0xFF) as i32;
-    let y2 = (winv & 0xFF) as i32;
-    let in_x = if x1 <= x2 {
-        x >= x1 && x < x2
-    } else {
-        x >= x1 || x < x2
-    };
-    let in_y = if y1 <= y2 {
-        y >= y1 && y < y2
-    } else {
-        y >= y1 || y < y2
-    };
-    in_x && in_y
-}
-
 /// Renders a complete GBA frame directly from bus VRAM/PRAM/OAM + per-scanline registers
 /// using `scratch` (pinned in PSP's 1-cycle 16 KB Scratchpad SRAM on hardware) and invokes
 /// `emit_row(y, row_pixels)` for each finished scanline (allowing direct VFPU burst writes
@@ -852,6 +868,25 @@ pub fn render_direct_with_scratch<F>(
         let objw_en = (regs.dispcnt & 0x8000) != 0;
         let any_win = win0_en || win1_en || objw_en;
         let bld_mode = (regs.bldcnt >> 6) & 3;
+        let evy = ((regs.bldy & 0x1F) as u32).min(16);
+        let eff_bld_mode = if (bld_mode == 2 || bld_mode == 3) && evy == 0 {
+            0
+        } else {
+            bld_mode
+        };
+
+        // Full-black / full-white uniform screen fade shortcut (skip all BG & sprite rendering!)
+        if !any_win && (regs.bldcnt & 0x3F) == 0x3F && evy == 16 && !obj_enabled {
+            if eff_bld_mode == 2 {
+                row_out.fill(0xFFFF);
+                emit_row(y, row_out);
+                continue;
+            } else if eff_bld_mode == 3 {
+                row_out.fill(0x8000);
+                emit_row(y, row_out);
+                continue;
+            }
+        }
 
         let mut any_semi = false;
         if obj_enabled {
@@ -874,9 +909,15 @@ pub fn render_direct_with_scratch<F>(
             );
         }
 
-        // ULTRA-FAST PATH: Mode 0 without windows, color blending, or semi-transparent sprites
-        // Paints layers back-to-front by priority directly into Scratchpad SRAM `row_out`!
-        if mode == 0 && !any_win && bld_mode == 0 && !any_semi {
+        // ULTRA-FAST PATH: Mode 0 without windows or semi-transparent sprites, and either
+        // no color effect OR uniform all-layer brightness fade (used on title/intro/map fades!)
+        let uniform_fade = (eff_bld_mode == 2 || eff_bld_mode == 3) && (regs.bldcnt & 0x3F) == 0x3F;
+        if mode == 0 && !any_win && !any_semi && (eff_bld_mode == 0 || uniform_fade) {
+            if uniform_fade && evy == 16 {
+                row_out.fill(if eff_bld_mode == 2 { 0xFFFF } else { 0x8000 });
+                emit_row(y, row_out);
+                continue;
+            }
             row_out.fill(backdrop);
             for prio in (0u8..4).rev() {
                 for bg in (0..4usize).rev() {
@@ -902,22 +943,64 @@ pub fn render_direct_with_scratch<F>(
                     }
                 }
             }
+            if eff_bld_mode == 2 {
+                for px in row_out.iter_mut() {
+                    *px = blend_brighten(*px, evy);
+                }
+            } else if eff_bld_mode == 3 {
+                for px in row_out.iter_mut() {
+                    *px = blend_darken(*px, evy);
+                }
+            }
             emit_row(y, row_out);
             continue;
         }
 
-        // FULL COMPOSITING PATH (windows, fades, alpha blending, or Modes 1-5)
-        let mut bg_active = [false; 4];
+        // FULL COMPOSITING PATH (windows, selective fades, alpha blending, semi-transparent sprites,
+        // or Modes 1-5) — pre-computes window mask & priority order ONCE per scanline!
+        if any_win {
+            let winout_lo = (regs.winout & 0x3F) as u8;
+            scratch.win_mask_line.fill(winout_lo);
+            if objw_en {
+                let obj_m = ((regs.winout >> 8) & 0x3F) as u8;
+                for gx in 0..GBA_WIDTH {
+                    if scratch.obj_win[gx] != 0 {
+                        scratch.win_mask_line[gx] = obj_m;
+                    }
+                }
+            }
+            if win1_en && in_window_y(y as i32, regs.win1v) {
+                fill_window_x(
+                    &mut scratch.win_mask_line,
+                    regs.win1h,
+                    ((regs.winin >> 8) & 0x3F) as u8,
+                );
+            }
+            if win0_en && in_window_y(y as i32, regs.win0v) {
+                fill_window_x(
+                    &mut scratch.win_mask_line,
+                    regs.win0h,
+                    (regs.winin & 0x3F) as u8,
+                );
+            }
+        }
+
+        let mut sorted_bgs = [(0u8, 0u8); 4]; // (prio, bg_idx)
+        let mut sorted_count = 0usize;
+
         match mode {
             0..=2 => {
-                for (bg, active) in bg_active.iter_mut().enumerate() {
+                for bg in 0..4usize {
                     if (regs.dispcnt & (1 << (8 + bg))) == 0 {
                         continue;
                     }
                     if (mode == 1 && bg == 3) || (mode == 2 && bg < 2) {
                         continue;
                     }
-                    *active = true;
+                    let prio = (regs.bgcnt[bg] & 3) as u8;
+                    sorted_bgs[sorted_count] = (prio, bg as u8);
+                    sorted_count += 1;
+
                     scratch.bg_bufs[bg][..out_w].fill(0);
                     let is_affine = (mode == 1 && bg == 2) || (mode == 2 && bg >= 2);
                     if is_affine {
@@ -944,7 +1027,8 @@ pub fn render_direct_with_scratch<F>(
             }
             3 => {
                 if (regs.dispcnt & 0x0400) != 0 {
-                    bg_active[2] = true;
+                    sorted_bgs[0] = ((regs.bgcnt[2] & 3) as u8, 2);
+                    sorted_count = 1;
                     scratch.bg_bufs[2][..out_w].fill(0);
                     let row_off = y * GBA_WIDTH * 2;
                     let dst_base = x_offset as usize;
@@ -957,7 +1041,8 @@ pub fn render_direct_with_scratch<F>(
             }
             4 => {
                 if (regs.dispcnt & 0x0400) != 0 {
-                    bg_active[2] = true;
+                    sorted_bgs[0] = ((regs.bgcnt[2] & 3) as u8, 2);
+                    sorted_count = 1;
                     scratch.bg_bufs[2][..out_w].fill(0);
                     let page = if (regs.dispcnt & 0x0010) != 0 {
                         0xA000
@@ -975,7 +1060,8 @@ pub fn render_direct_with_scratch<F>(
                 }
             }
             5 if y < 128 && (regs.dispcnt & 0x0400) != 0 => {
-                bg_active[2] = true;
+                sorted_bgs[0] = ((regs.bgcnt[2] & 3) as u8, 2);
+                sorted_count = 1;
                 scratch.bg_bufs[2][..out_w].fill(0);
                 let page = if (regs.dispcnt & 0x0010) != 0 {
                     0xA000
@@ -993,92 +1079,168 @@ pub fn render_direct_with_scratch<F>(
             _ => {}
         }
 
+        // Stable insertion sort by `(prio, bg_idx)` (at most 4 elements!)
+        for a in 1..sorted_count {
+            let key = sorted_bgs[a];
+            let mut b = a;
+            while b > 0 && sorted_bgs[b - 1] > key {
+                sorted_bgs[b] = sorted_bgs[b - 1];
+                b -= 1;
+            }
+            sorted_bgs[b] = key;
+        }
+
+        // Fast Sub-Path A: Windows or Modes 1-5 with NO blending and NO semi-transparent sprites!
+        // Only needs the single highest-priority non-zero pixel (zero `bot` tracking!).
+        if eff_bld_mode == 0 && !any_semi {
+            for (ox, out_px) in row_out.iter_mut().enumerate().take(out_w) {
+                let x = (ox as i32) - x_offset;
+                let in_gba = x >= 0 && x < GBA_WIDTH as i32;
+                let win_mask = if any_win && in_gba {
+                    scratch.win_mask_line[x as usize]
+                } else {
+                    0x3F
+                };
+                let (obj_c, obj_p) = if obj_enabled && in_gba && (win_mask & 0x10) != 0 {
+                    let gx = x as usize;
+                    let c = scratch.obj_color[gx];
+                    (c, if c != 0 { scratch.obj_prio[gx] } else { 255 })
+                } else {
+                    (0u16, 255u8)
+                };
+
+                let mut pixel = backdrop;
+                let mut found = false;
+                for &(bg_prio, bg) in sorted_bgs.iter().take(sorted_count) {
+                    if obj_p <= bg_prio {
+                        pixel = obj_c;
+                        found = true;
+                        break;
+                    }
+                    if (win_mask & (1 << bg)) != 0 {
+                        let c = scratch.bg_bufs[bg as usize][ox];
+                        if c != 0 {
+                            pixel = c;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if !found && obj_p != 255 {
+                    pixel = obj_c;
+                }
+                *out_px = pixel;
+            }
+            emit_row(y, row_out);
+            continue;
+        }
+
+        // Fast Sub-Path B: Alpha blending, selective brightness fade, or semi-transparent sprites.
+        // Walks layers strictly front-to-back and exits immediately once `top` (and `bot`, ONLY
+        // when this pixel actually needs alpha blending!) are resolved.
         let eva = ((regs.bldalpha & 0x1F) as u32).min(16);
         let evb = (((regs.bldalpha >> 8) & 0x1F) as u32).min(16);
-        let evy = ((regs.bldy & 0x1F) as u32).min(16);
-        let bg_prios = [
-            (regs.bgcnt[0] & 3) as u8,
-            (regs.bgcnt[1] & 3) as u8,
-            (regs.bgcnt[2] & 3) as u8,
-            (regs.bgcnt[3] & 3) as u8,
-        ];
+        let bldcnt = regs.bldcnt;
 
         for (ox, out_px) in row_out.iter_mut().enumerate().take(out_w) {
             let x = (ox as i32) - x_offset;
             let in_gba = x >= 0 && x < GBA_WIDTH as i32;
-
-            let win_mask: u8 = if any_win && in_gba {
-                if win0_en && in_window(x, y as i32, regs.win0h, regs.win0v) {
-                    (regs.winin & 0x3F) as u8
-                } else if win1_en && in_window(x, y as i32, regs.win1h, regs.win1v) {
-                    ((regs.winin >> 8) & 0x3F) as u8
-                } else if objw_en && scratch.obj_win[x as usize] != 0 {
-                    ((regs.winout >> 8) & 0x3F) as u8
-                } else {
-                    (regs.winout & 0x3F) as u8
-                }
+            let win_mask = if any_win && in_gba {
+                scratch.win_mask_line[x as usize]
             } else {
                 0x3F
             };
+            let allow_fx = (win_mask & 0x20) != 0;
 
-            let mut top = PixelSlot {
-                color: backdrop,
-                prio: 4,
-                layer: LAYER_BD,
-                semi_transparent: false,
+            let (obj_c, obj_p, obj_s) = if obj_enabled && in_gba && (win_mask & 0x10) != 0 {
+                let gx = x as usize;
+                let c = scratch.obj_color[gx];
+                if c != 0 {
+                    (c, scratch.obj_prio[gx], scratch.obj_semi[gx] != 0)
+                } else {
+                    (0u16, 255u8, false)
+                }
+            } else {
+                (0u16, 255u8, false)
             };
-            let mut bot = top;
 
-            for bg in 0..4usize {
-                if bg_active[bg] && (win_mask & (1 << bg)) != 0 {
-                    let c = scratch.bg_bufs[bg][ox];
+            let mut top_c = backdrop;
+            let mut top_layer = LAYER_BD;
+            let mut top_semi = false;
+            let mut has_top = false;
+            let mut need_bot = false;
+            let mut bot_c = backdrop;
+            let mut bot_layer = LAYER_BD;
+            let mut has_bot = false;
+            let mut obj_done = obj_p == 255;
+
+            for &(bg_prio, bg) in sorted_bgs.iter().take(sorted_count) {
+                if !obj_done && obj_p <= bg_prio {
+                    obj_done = true;
+                    if !has_top {
+                        top_c = obj_c;
+                        top_layer = LAYER_OBJ;
+                        top_semi = obj_s;
+                        has_top = true;
+                        need_bot =
+                            top_semi || (allow_fx && eff_bld_mode == 1 && (bldcnt & (1 << 4)) != 0);
+                        if !need_bot {
+                            break;
+                        }
+                    } else {
+                        bot_c = obj_c;
+                        bot_layer = LAYER_OBJ;
+                        has_bot = true;
+                        break;
+                    }
+                }
+                if (win_mask & (1 << bg)) != 0 {
+                    let c = scratch.bg_bufs[bg as usize][ox];
                     if c != 0 {
-                        push_layer(
-                            &mut top,
-                            &mut bot,
-                            PixelSlot {
-                                color: c,
-                                prio: bg_prios[bg],
-                                layer: LAYER_BG0 + (bg as u8),
-                                semi_transparent: false,
-                            },
-                        );
+                        if !has_top {
+                            top_c = c;
+                            top_layer = LAYER_BG0 + bg;
+                            has_top = true;
+                            need_bot =
+                                allow_fx && eff_bld_mode == 1 && (bldcnt & (1 << top_layer)) != 0;
+                            if !need_bot {
+                                break;
+                            }
+                        } else {
+                            bot_c = c;
+                            bot_layer = LAYER_BG0 + bg;
+                            has_bot = true;
+                            break;
+                        }
                     }
                 }
             }
 
-            if obj_enabled && in_gba && (win_mask & 0x10) != 0 {
-                let gx = x as usize;
-                let oc = scratch.obj_color[gx];
-                if oc != 0 {
-                    push_layer(
-                        &mut top,
-                        &mut bot,
-                        PixelSlot {
-                            color: oc,
-                            prio: scratch.obj_prio[gx],
-                            layer: LAYER_OBJ,
-                            semi_transparent: scratch.obj_semi[gx] != 0,
-                        },
-                    );
+            if !obj_done && (!has_top || (need_bot && !has_bot)) {
+                if !has_top {
+                    top_c = obj_c;
+                    top_layer = LAYER_OBJ;
+                    top_semi = obj_s;
+                } else {
+                    bot_c = obj_c;
+                    bot_layer = LAYER_OBJ;
                 }
             }
 
-            let allow_fx = (win_mask & 0x20) != 0;
-            let top_target = (regs.bldcnt & (1 << top.layer)) != 0;
-            let bot_target = (regs.bldcnt & (1 << (8 + bot.layer))) != 0;
+            let top_target = (bldcnt & (1 << top_layer)) != 0;
+            let bot_target = (bldcnt & (1 << (8 + bot_layer))) != 0;
 
-            *out_px = if top.semi_transparent && bot_target {
-                blend_alpha(top.color, bot.color, eva, evb)
+            *out_px = if top_semi && bot_target {
+                blend_alpha(top_c, bot_c, eva, evb)
             } else if allow_fx && top_target {
-                match bld_mode {
-                    1 if bot_target => blend_alpha(top.color, bot.color, eva, evb),
-                    2 => blend_brighten(top.color, evy),
-                    3 => blend_darken(top.color, evy),
-                    _ => top.color,
+                match eff_bld_mode {
+                    1 if bot_target => blend_alpha(top_c, bot_c, eva, evb),
+                    2 => blend_brighten(top_c, evy),
+                    3 => blend_darken(top_c, evy),
+                    _ => top_c,
                 }
             } else {
-                top.color
+                top_c
             };
         }
 
@@ -1335,5 +1497,58 @@ mod tests {
             |y, row| direct_w[y * WIDE_WIDTH..(y + 1) * WIDE_WIDTH].copy_from_slice(row),
         );
         assert_eq!(direct_w, expected_w);
+    }
+
+    #[test]
+    fn fast_compositor_handles_windows_semi_transparent_sprites_and_brightness_fades() {
+        let mut snap = PpuFrameSnapshot::boxed_new();
+        // Palette: BG0 color 1 = pure red (0x001F), OBJ color 1 = pure blue (0x7C00)
+        snap.pram[2..4].copy_from_slice(&0x001Fu16.to_le_bytes());
+        snap.pram[512 + 2..512 + 4].copy_from_slice(&0x7C00u16.to_le_bytes());
+        snap.vram[32..64].fill(0x11); // BG tile 1
+        snap.vram[0x10020..0x10040].fill(0x11); // OBJ tile 1
+        for tx in 0..30usize {
+            snap.vram[0x0800 + tx * 2..0x0802 + tx * 2].copy_from_slice(&1u16.to_le_bytes());
+        }
+        // Semi-transparent 8x8 sprite at (x=8, y=0): attr0 bit 10 = semi-transparent (0x0400)
+        snap.oam[0..2].copy_from_slice(&0x0400u16.to_le_bytes());
+        snap.oam[2..4].copy_from_slice(&8u16.to_le_bytes());
+        snap.oam[4..6].copy_from_slice(&1u16.to_le_bytes());
+
+        // 1. Title-screen style semi-transparent OBJ (blue) blended 50/50 over BG0 (red) + WIN0 masking!
+        for line in &mut snap.lines {
+            line.dispcnt = 0x3140; // Mode 0, BG0 + OBJ 1D + WIN0
+            line.bgcnt[0] = 0x0100; // screen base 1 (0x0800), prio 0
+            line.win0h = (4 << 8) | 20; // x in [4, 20)
+            line.win0v = 8; // y in [0, 8)
+            line.winin = 0x003F; // inside WIN0: BG0 + OBJ + FX
+            line.winout = 0x0001; // outside WIN0: BG0 only
+            line.bldcnt = 0x0100; // 2nd target = BG0 (semi-transparent OBJ always forces alpha!)
+            line.bldalpha = (8 << 8) | 8; // 50% / 50%
+        }
+        let mut fb = alloc::vec![0u16; GBA_WIDTH * GBA_HEIGHT];
+        render_frame_abgr1555(&snap, &mut fb);
+        // x=0 (outside WIN0): pure red BG0
+        assert_eq!(fb[0], 0x801F);
+        // x=10 (inside WIN0, semi-transparent blue OBJ over red BG0): 50% R (15) + 50% B (15)
+        let blended = fb[10];
+        assert_eq!(blended & 0x1F, 15);
+        assert_eq!((blended >> 10) & 0x1F, 15);
+
+        // 2. Uniform darken fade (evy=16 -> full black 0x8000; evy=8 -> half red)
+        snap.oam.fill(0);
+        for line in &mut snap.lines {
+            line.dispcnt = 0x0100; // Mode 0, BG0 only, no windows
+            line.bldcnt = 0x00FF; // darken (mode=3) all layers (0x3F)
+            line.bldy = 8;
+        }
+        render_frame_abgr1555(&snap, &mut fb);
+        assert_eq!(fb[0] & 0x1F, 16); // 31 - ((31*8)>>4) = 31 - 15 = 16
+
+        for line in &mut snap.lines {
+            line.bldy = 16;
+        }
+        render_frame_abgr1555(&snap, &mut fb);
+        assert_eq!(fb[0], 0x8000);
     }
 }

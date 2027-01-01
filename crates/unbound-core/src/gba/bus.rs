@@ -211,6 +211,10 @@ pub struct JitMemMap {
     pub rom_len: u32,
     pub ewram_ptr: *mut u8,
     pub iwram_ptr: *mut u8,
+    /// Bitmask of 1 KB IWRAM pages (`0..32`) that currently hold compiled JIT blocks.
+    /// Inline JIT stores into IWRAM check `(iwram_code_mask >> page) & 1` and bail to Rust
+    /// for self-modifying-code invalidation without ever penalizing stack/data writes.
+    pub iwram_code_mask: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -241,6 +245,7 @@ pub struct GbaBus {
     pub oam: [u8; OAM_SIZE],
     pub dirty_vram_mask: u32,
     pub iwram_generation: u32,
+    pub iwram_dirty_pages: u32,
     pub flash: Flash1M,
     pub rtc: GpioRtc,
     pub apu: GbaApu,
@@ -284,6 +289,7 @@ impl GbaBus {
             oam: [0u8; OAM_SIZE],
             dirty_vram_mask: 0x00FF_FFFF,
             iwram_generation: 0,
+            iwram_dirty_pages: 0,
             flash: Flash1M::new(),
             rtc: GpioRtc::new(RtcDateTime::default()),
             apu: GbaApu::new(),
@@ -319,7 +325,7 @@ impl GbaBus {
 
     /// Returns a C-ABI memory pointer map for the MIPS Allegrex JIT.
     #[inline(always)]
-    pub fn jit_mem_map(&mut self) -> JitMemMap {
+    pub fn jit_mem_map(&mut self, iwram_code_mask: u32) -> JitMemMap {
         let (rom_ptr, rom_len) = match &self.rom {
             RomBacking::InMemory(v) if v.len() >= 4 => (v.as_ptr(), v.len() as u32),
             _ => (core::ptr::null(), 0),
@@ -329,6 +335,7 @@ impl GbaBus {
             rom_len,
             ewram_ptr: self.ewram.as_mut_ptr(),
             iwram_ptr: self.iwram.as_mut_ptr(),
+            iwram_code_mask,
         }
     }
 
@@ -361,6 +368,7 @@ impl GbaBus {
         self.vram.fill(0);
         self.oam.fill(0);
         self.dirty_vram_mask = 0x00FF_FFFF;
+        self.iwram_dirty_pages = 0;
         self.lcd = ScanlineRegs::default();
         self.dispstat = 0;
         self.vcount = 0;
@@ -572,8 +580,10 @@ impl GbaBus {
         match addr >> 24 {
             0x02 => self.ewram[(addr as usize) & 0x3_FFFF] = val,
             0x03 => {
-                self.iwram[(addr as usize) & 0x7FFF] = val;
+                let i = (addr as usize) & 0x7FFF;
+                self.iwram[i] = val;
                 self.iwram_generation = self.iwram_generation.wrapping_add(1);
+                self.iwram_dirty_pages |= 1u32 << (i >> 10);
             }
             0x04 => {
                 let reg = addr & 0xFFFF;
@@ -664,6 +674,7 @@ impl GbaBus {
                 self.iwram[i] = b[0];
                 self.iwram[i + 1] = b[1];
                 self.iwram_generation = self.iwram_generation.wrapping_add(1);
+                self.iwram_dirty_pages |= 1u32 << (i >> 10);
             }
             0x04 => self.write_io16(a, val),
             0x05 => {
@@ -707,6 +718,7 @@ impl GbaBus {
                 let i = (a as usize) & 0x7FFF;
                 self.iwram[i..i + 4].copy_from_slice(&val.to_le_bytes());
                 self.iwram_generation = self.iwram_generation.wrapping_add(1);
+                self.iwram_dirty_pages |= 1u32 << (i >> 10);
             }
             0x04 => match a & 0xFFFF {
                 0x00A0 => self.apu.push_fifo_a(val),
@@ -824,7 +836,7 @@ impl GbaBus {
             0x0052 => self.lcd.bldalpha,
             0x0080 => self.apu.soundcnt_l,
             0x0082 => self.apu.soundcnt_h,
-            0x0084 => self.apu.soundcnt_x,
+            0x0084 => self.apu.soundcnt_x_with_status(),
             0x00BA => self.dma[0].cnt_h,
             0x00C6 => self.dma[1].cnt_h,
             0x00D2 => self.dma[2].cnt_h,
@@ -923,10 +935,12 @@ impl GbaBus {
             0x0050 => self.lcd.bldcnt = val,
             0x0052 => self.lcd.bldalpha = val,
             0x0054 => self.lcd.bldy = val,
-            0x0062 => self.apu.psg_vol[0] = ((val >> 12) & 0x0F) as u8,
-            0x0064 => self.apu.psg_freq[0] = val & 0x07FF,
-            0x0068 => self.apu.psg_vol[1] = ((val >> 12) & 0x0F) as u8,
-            0x006C => self.apu.psg_freq[1] = val & 0x07FF,
+            0x0062 => self.apu.write_sq_cnt_h(0, val),
+            0x0064 => self.apu.write_sq_cnt_x(0, val),
+            0x0068 => self.apu.write_sq_cnt_h(1, val),
+            0x006C => self.apu.write_sq_cnt_x(1, val),
+            0x0078 => self.apu.write_noise_cnt_l(val),
+            0x007C => self.apu.write_noise_cnt_h(val),
             0x0080 => self.apu.soundcnt_l = val,
             0x0082 => {
                 self.apu.soundcnt_h = val;
@@ -1047,23 +1061,226 @@ impl GbaBus {
         let mut sad = self.dma[ch].int_sad;
         let mut dad = self.dma[ch].int_dad;
 
-        for _ in 0..count {
-            if word_32 {
-                let v = self.read32(sad);
-                self.write32(dad, v);
+        // Bulk fast path for contiguous linear DMA copies (e.g. VRAM/PRAM/OAM/EWRAM/IWRAM
+        // uploads & fills in Pokemon Unbound, eliminating tens of thousands of per-word matches).
+        let byte_len = (count as usize).saturating_mul(step as usize);
+        let handled_bulk = if !is_fifo && count >= 8 && (dst_mode == 0 || dst_mode == 3) {
+            let align_mask = step - 1;
+            let s_addr = sad & !align_mask;
+            let d_addr = dad & !align_mask;
+            if src_mode == 0 {
+                // Contiguous copy: src_region -> dst_region (no wraparound & no self-overlap)
+                let src_slice: Option<&[u8]> = match s_addr >> 24 {
+                    0x02 => {
+                        let off = (s_addr as usize) & 0x3_FFFF;
+                        (off + byte_len <= self.ewram.len())
+                            .then(|| &self.ewram[off..off + byte_len])
+                    }
+                    0x03 => {
+                        let off = (s_addr as usize) & 0x7FFF;
+                        (off + byte_len <= self.iwram.len())
+                            .then(|| &self.iwram[off..off + byte_len])
+                    }
+                    0x08..=0x0D => {
+                        let off = (s_addr as usize) & 0x01FF_FFFF;
+                        match &self.rom {
+                            RomBacking::InMemory(v)
+                                if off + byte_len <= v.len()
+                                    && !(off < 0xCA && self.rtc.is_readable()) =>
+                            {
+                                Some(&v[off..off + byte_len])
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(src_bytes) = src_slice {
+                    let s_ptr = src_bytes.as_ptr();
+                    let s_reg = s_addr >> 24;
+                    let d_reg = d_addr >> 24;
+                    let mut ok = false;
+                    if s_reg != d_reg {
+                        match d_reg {
+                            0x02 => {
+                                let off = (d_addr as usize) & 0x3_FFFF;
+                                if off + byte_len <= self.ewram.len() {
+                                    unsafe {
+                                        core::ptr::copy_nonoverlapping(
+                                            s_ptr,
+                                            self.ewram.as_mut_ptr().add(off),
+                                            byte_len,
+                                        );
+                                    }
+                                    ok = true;
+                                }
+                            }
+                            0x03 => {
+                                let off = (d_addr as usize) & 0x7FFF;
+                                if off + byte_len <= self.iwram.len() {
+                                    unsafe {
+                                        core::ptr::copy_nonoverlapping(
+                                            s_ptr,
+                                            self.iwram.as_mut_ptr().add(off),
+                                            byte_len,
+                                        );
+                                    }
+                                    let p0 = off >> 10;
+                                    let p1 = (off + byte_len - 1) >> 10;
+                                    for p in p0..=p1 {
+                                        self.iwram_dirty_pages |= 1u32 << (p & 31);
+                                    }
+                                    self.iwram_generation = self.iwram_generation.wrapping_add(1);
+                                    ok = true;
+                                }
+                            }
+                            0x05 => {
+                                let off = (d_addr as usize) & 0x3FF;
+                                if off + byte_len <= self.pram.len() {
+                                    unsafe {
+                                        core::ptr::copy_nonoverlapping(
+                                            s_ptr,
+                                            self.pram.as_mut_ptr().add(off),
+                                            byte_len,
+                                        );
+                                    }
+                                    ok = true;
+                                }
+                            }
+                            0x06 => {
+                                let off = Self::vram_index(d_addr);
+                                if off + byte_len <= self.vram.len() {
+                                    unsafe {
+                                        core::ptr::copy_nonoverlapping(
+                                            s_ptr,
+                                            self.vram.as_mut_ptr().add(off),
+                                            byte_len,
+                                        );
+                                    }
+                                    let p0 = (off >> 12).min(23);
+                                    let p1 = ((off + byte_len - 1) >> 12).min(23);
+                                    for p in p0..=p1 {
+                                        self.dirty_vram_mask |= 1u32 << p;
+                                    }
+                                    ok = true;
+                                }
+                            }
+                            0x07 => {
+                                let off = (d_addr as usize) & 0x3FF;
+                                if off + byte_len <= self.oam.len() {
+                                    unsafe {
+                                        core::ptr::copy_nonoverlapping(
+                                            s_ptr,
+                                            self.oam.as_mut_ptr().add(off),
+                                            byte_len,
+                                        );
+                                    }
+                                    ok = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if ok {
+                        sad = sad.wrapping_add(byte_len as u32);
+                        dad = dad.wrapping_add(byte_len as u32);
+                    }
+                    ok
+                } else {
+                    false
+                }
+            } else if src_mode == 2 {
+                // Fast fixed-source fill (DmaFill16 / DmaFill32 — VRAM/OAM/PLTT/EWRAM clears!)
+                let fill_val = if word_32 {
+                    self.read32(s_addr)
+                } else {
+                    let h = self.read16(s_addr) as u32;
+                    h | (h << 16)
+                };
+                if fill_val == 0 {
+                    let mut ok = false;
+                    match d_addr >> 24 {
+                        0x02 => {
+                            let off = (d_addr as usize) & 0x3_FFFF;
+                            if off + byte_len <= self.ewram.len() {
+                                self.ewram[off..off + byte_len].fill(0);
+                                ok = true;
+                            }
+                        }
+                        0x03 => {
+                            let off = (d_addr as usize) & 0x7FFF;
+                            if off + byte_len <= self.iwram.len() {
+                                self.iwram[off..off + byte_len].fill(0);
+                                let p0 = off >> 10;
+                                let p1 = (off + byte_len - 1) >> 10;
+                                for p in p0..=p1 {
+                                    self.iwram_dirty_pages |= 1u32 << (p & 31);
+                                }
+                                self.iwram_generation = self.iwram_generation.wrapping_add(1);
+                                ok = true;
+                            }
+                        }
+                        0x05 => {
+                            let off = (d_addr as usize) & 0x3FF;
+                            if off + byte_len <= self.pram.len() {
+                                self.pram[off..off + byte_len].fill(0);
+                                ok = true;
+                            }
+                        }
+                        0x06 => {
+                            let off = Self::vram_index(d_addr);
+                            if off + byte_len <= self.vram.len() {
+                                self.vram[off..off + byte_len].fill(0);
+                                let p0 = (off >> 12).min(23);
+                                let p1 = ((off + byte_len - 1) >> 12).min(23);
+                                for p in p0..=p1 {
+                                    self.dirty_vram_mask |= 1u32 << p;
+                                }
+                                ok = true;
+                            }
+                        }
+                        0x07 => {
+                            let off = (d_addr as usize) & 0x3FF;
+                            if off + byte_len <= self.oam.len() {
+                                self.oam[off..off + byte_len].fill(0);
+                                ok = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if ok {
+                        dad = dad.wrapping_add(byte_len as u32);
+                    }
+                    ok
+                } else {
+                    false
+                }
             } else {
-                let v = self.read16(sad);
-                self.write16(dad, v);
+                false
             }
-            match src_mode {
-                0 => sad = sad.wrapping_add(step),
-                1 => sad = sad.wrapping_sub(step),
-                _ => {}
-            }
-            match dst_mode {
-                0 | 3 => dad = dad.wrapping_add(step),
-                1 => dad = dad.wrapping_sub(step),
-                _ => {}
+        } else {
+            false
+        };
+
+        if !handled_bulk {
+            for _ in 0..count {
+                if word_32 {
+                    let v = self.read32(sad);
+                    self.write32(dad, v);
+                } else {
+                    let v = self.read16(sad);
+                    self.write16(dad, v);
+                }
+                match src_mode {
+                    0 => sad = sad.wrapping_add(step),
+                    1 => sad = sad.wrapping_sub(step),
+                    _ => {}
+                }
+                match dst_mode {
+                    0 | 3 => dad = dad.wrapping_add(step),
+                    1 => dad = dad.wrapping_sub(step),
+                    _ => {}
+                }
             }
         }
 
@@ -1339,5 +1556,34 @@ mod tests {
         bus.write16(0x0400_0038, 0x0100);
         bus.write16(0x0400_003A, 0x0002);
         assert_eq!(bus.lcd.bg3x, 0x0002_0100);
+    }
+
+    #[test]
+    fn bulk_dma3_copy_and_zero_fill_update_vram_and_iwram_dirty_pages() {
+        let mut rom = vec![0u8; 0x400];
+        for i in 0..64u32 {
+            rom[0x100 + (i as usize) * 4..0x104 + (i as usize) * 4]
+                .copy_from_slice(&(0xA500_0000 | i).to_le_bytes());
+        }
+        let mut bus = GbaBus::new(RomBacking::InMemory(rom));
+        bus.iwram_dirty_pages = 0;
+
+        // 1. Bulk DMA3 copy: 64 words (256 B) ROM 0x0800_0100 -> IWRAM 0x0300_1000 (page 4)
+        bus.write32(0x0400_00D4, 0x0800_0100);
+        bus.write32(0x0400_00D8, 0x0300_1000);
+        bus.write16(0x0400_00DC, 64);
+        bus.write16(0x0400_00DE, 0x8400); // enable + 32-bit + immediate
+        assert_eq!(bus.read32(0x0300_1000), 0xA500_0000);
+        assert_eq!(bus.read32(0x0300_10FC), 0xA500_003F);
+        assert_ne!(bus.iwram_dirty_pages & (1 << 4), 0);
+
+        // 2. Bulk DMA3 zero-fill: clear 256 bytes of VRAM via fixed zero source
+        bus.vram[..256].fill(0x77);
+        bus.write32(0x0200_0000, 0);
+        bus.write32(0x0400_00D4, 0x0200_0000);
+        bus.write32(0x0400_00D8, 0x0600_0000);
+        bus.write16(0x0400_00DC, 64);
+        bus.write16(0x0400_00DE, 0x8500); // enable + 32-bit + src_mode=2 (fixed)
+        assert!(bus.vram[..256].iter().all(|&b| b == 0));
     }
 }

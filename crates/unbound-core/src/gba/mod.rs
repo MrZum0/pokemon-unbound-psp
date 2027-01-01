@@ -173,27 +173,46 @@ impl GbaSystem {
                 break;
             }
 
-            // O(1) direct-mapped native MIPS Allegrex JIT fast path across full 32 MB ROM (0x08..0x09)
+            // O(1) chained native MIPS Allegrex JIT across full 32 MB ROM (0x08..0x09) + IWRAM (0x03)
+            // supporting BOTH Thumb and ARM32 (including pokefirered/Unbound SoundMainRAM mixer!)
             #[cfg(target_os = "psp")]
             if self.dynarec_enabled
-                && self.cpu.is_thumb()
                 && !self.bus.pending_irq()
-                && matches!(self.cpu.ctx.r[15] >> 24, 0x08 | 0x09)
+                && matches!(self.cpu.ctx.r[15] >> 24, 0x03 | 0x08 | 0x09)
             {
-                let pc = self.cpu.ctx.r[15] & !1;
-                let block_opt = if let Some(b) = self.dynarec.lookup(pc) {
-                    Some(b)
-                } else if !self.dynarec.is_rejected(pc) {
-                    let mut preview = [0u16; 24];
-                    for (i, slot) in preview.iter_mut().enumerate() {
-                        *slot = self.bus.fetch16(pc.wrapping_add((i as u32) * 2));
-                    }
-                    let bus_ref = &mut self.bus;
-                    let compiled =
+                if (self.bus.iwram_dirty_pages & self.dynarec.iwram_code_mask) != 0 {
+                    self.dynarec
+                        .invalidate_iwram_pages(self.bus.iwram_dirty_pages);
+                }
+                self.bus.iwram_dirty_pages = 0;
+
+                let is_thumb = self.cpu.is_thumb();
+                let pc = if is_thumb {
+                    self.cpu.ctx.r[15] & !1
+                } else {
+                    self.cpu.ctx.r[15] & !3
+                };
+
+                let have_block = if self.dynarec.lookup_mode(pc, is_thumb).is_some() {
+                    true
+                } else if !self.dynarec.is_rejected_mode(pc, is_thumb) {
+                    let compiled = if is_thumb {
+                        let mut preview = [0u16; 24];
+                        for (i, slot) in preview.iter_mut().enumerate() {
+                            *slot = self.bus.fetch16(pc.wrapping_add((i as u32) * 2));
+                        }
+                        let bus_ref = &mut self.bus;
                         self.dynarec
                             .compile_thumb_block_with_pool(pc, &preview, |addr| {
                                 bus_ref.fetch32(addr)
-                            });
+                            })
+                    } else {
+                        let mut preview = [0u32; 24];
+                        for (i, slot) in preview.iter_mut().enumerate() {
+                            *slot = self.bus.fetch32(pc.wrapping_add((i as u32) * 4));
+                        }
+                        self.dynarec.compile_arm_block(pc, &preview)
+                    };
                     if let Some(sync_fn) = flush_icache {
                         if self.dynarec.cache_flushed_since_sync {
                             self.dynarec.cache_flushed_since_sync = false;
@@ -205,17 +224,26 @@ impl GbaSystem {
                             sync_fn(self.dynarec.block_ptr(&blk), blk.word_len * 4);
                         }
                     }
-                    compiled
+                    compiled.is_some()
                 } else {
-                    None
+                    false
                 };
 
-                if let Some(blk) = block_opt {
-                    let budget = (target_cycles - ran).clamp(1, 256) as i32;
-                    let mem = self.bus.jit_mem_map();
+                if have_block {
+                    if self.dynarec.cache_flushed_since_sync {
+                        self.dynarec.cache_flushed_since_sync = false;
+                        if let Some(sync_fn) = flush_icache {
+                            sync_fn(
+                                self.dynarec.code_buf_ptr(),
+                                self.dynarec.code_buf_capacity_bytes(),
+                            );
+                        }
+                    }
+                    let budget = (target_cycles - ran).clamp(1, 384) as i32;
+                    let mem = self.bus.jit_mem_map(self.dynarec.iwram_code_mask);
                     let step_c = unsafe {
                         self.dynarec
-                            .execute_native_psp(&blk, &mut self.cpu.ctx, &mem, budget)
+                            .execute_chained_psp(&mut self.cpu.ctx, &mem, budget)
                     };
                     if step_c > 0 {
                         ran = ran.saturating_add(step_c);
@@ -227,7 +255,7 @@ impl GbaSystem {
                         }
                         continue;
                     }
-                    // step_c == 0 means the first instruction bailed on I/O/VRAM/Flash:
+                    // step_c == 0 means the first instruction bailed on I/O/VRAM/Flash/SMC:
                     // fall through cleanly to execute that single instruction in the interpreter!
                 }
             }
