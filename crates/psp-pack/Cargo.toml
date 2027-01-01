@@ -1,0 +1,19 @@
+[package]
+name = "psp-pack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure-Rust PSP PARAM.SFO encoder, EBOOT.PBP packer/reader, Borrius XMB artwork generator, and USB Memory Stick deployer"
+
+[dependencies]
+unbound-core.workspace = true
+unbound-patcher.workspace = true
+crc32fast.workspace = true
+image.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

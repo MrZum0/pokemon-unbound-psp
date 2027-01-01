@@ -1,0 +1,18 @@
+[package]
+name = "unbound-patcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "FireRed 1.0 Squirrels validator, UPS binary patcher, ZIP extractor, and ARM/Thumb static block analyzer for Pokemon Unbound"
+
+[dependencies]
+unbound-core.workspace = true
+crc32fast.workspace = true
+sha1.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+
+[lints]
+workspace = true

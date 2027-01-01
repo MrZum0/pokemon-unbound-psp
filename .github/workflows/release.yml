@@ -1,0 +1,90 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-builders:
+    name: Package Builder (${{ matrix.target_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            target_name: macos-arm64
+            bin_name: unbound-psp-builder
+          - os: ubuntu-latest
+            target_name: linux-x86_64
+            bin_name: unbound-psp-builder
+          - os: windows-latest
+            target_name: windows-x86_64
+            bin_name: unbound-psp-builder.exe
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release builder
+        run: cargo build --release -p unbound-psp-builder
+
+      - name: Stage archive
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/release/${{ matrix.bin_name }}" "dist/unbound-psp-builder-${{ matrix.target_name }}${EXT:-}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: builder-${{ matrix.target_name }}
+          path: dist/*
+
+  build-psp-runtime:
+    name: Build Prebuilt PSP Runtime EBOOT.PBP
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly-2026-04-13 --component rust-src
+      - run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/AndrewAltimit/rust-psp/releases/download/v1.1.2/rust-psp-tools-linux-x86_64.tar.gz" \
+            | tar -xz -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - working-directory: psp-runtime
+        run: cargo psp --release
+      - run: cp psp-runtime/target/mipsel-sony-psp/release/EBOOT.PBP unbound-psp-runtime-EBOOT.PBP
+      - uses: actions/upload-artifact@v4
+        with:
+          name: psp-runtime-eboot
+          path: unbound-psp-runtime-EBOOT.PBP
+
+  publish-release:
+    needs: [build-builders, build-psp-runtime]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          body: |
+            ## Pokemon Unbound PSP Builder & Native Rust PSP Runtime
+
+            > **AI Disclaimer:** AI was used in the creation of this project. No copyrighted ROMs, patches, or BIOS files are included.
+
+            ### Included Assets
+            - `unbound-psp-builder-*`: Native desktop GUI & CLI for macOS, Linux, and Windows
+            - `unbound-psp-runtime-EBOOT.PBP`: Prebuilt kernel-mode PSP runtime (select in the GUI for instant packaging without installing Rust/cargo-psp)

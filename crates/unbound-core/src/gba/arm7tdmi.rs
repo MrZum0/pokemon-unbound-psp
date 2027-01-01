@@ -1,0 +1,1445 @@
+//! Full ARM7TDMI (ARM + Thumb) CPU core with 64-byte aligned CpuContext for PSP Scratchpad & MIPS JIT.
+
+use crate::gba::bios_hle::{
+    bios_sin_cos_q8, lz77_decompress_to_slice, rl_decompress_to_slice, swi_arctan, swi_arctan2,
+    swi_div, swi_sqrt,
+};
+use crate::gba::bus::GbaBus;
+use alloc::vec;
+
+pub const FLAG_N: u32 = 1 << 31;
+pub const FLAG_Z: u32 = 1 << 30;
+pub const FLAG_C: u32 = 1 << 29;
+pub const FLAG_V: u32 = 1 << 28;
+pub const FLAG_I: u32 = 1 << 7;
+pub const FLAG_F: u32 = 1 << 6;
+pub const FLAG_T: u32 = 1 << 5;
+
+pub const MODE_USR: u32 = 0x10;
+pub const MODE_FIQ: u32 = 0x11;
+pub const MODE_IRQ: u32 = 0x12;
+pub const MODE_SVC: u32 = 0x13;
+pub const MODE_ABT: u32 = 0x17;
+pub const MODE_UND: u32 = 0x1B;
+pub const MODE_SYS: u32 = 0x1F;
+
+/// Fixed-layout C-ABI register file accessed directly by the MIPS Allegrex JIT at constant offsets.
+/// Offsets: r[0..16] = 0..64, cpsr = 64, cycles_done = 68.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub struct CpuContext {
+    pub r: [u32; 16],
+    pub cpsr: u32,
+    pub cycles_done: u32,
+}
+
+impl Default for CpuContext {
+    fn default() -> Self {
+        Self {
+            r: [0; 16],
+            cpsr: MODE_SYS,
+            cycles_done: 0,
+        }
+    }
+}
+
+pub struct Arm7Tdmi {
+    pub ctx: CpuContext,
+    pub banked_r13: [u32; 6],
+    pub banked_r14: [u32; 6],
+    pub banked_spsr: [u32; 6],
+    pub fiq_r8_12: [u32; 5],
+    pub usr_r8_12: [u32; 5],
+}
+
+impl Default for Arm7Tdmi {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline]
+fn mode_bank_idx(mode: u32) -> usize {
+    match mode & 0x1F {
+        MODE_FIQ => 1,
+        MODE_IRQ => 2,
+        MODE_SVC => 3,
+        MODE_ABT => 4,
+        MODE_UND => 5,
+        _ => 0, // USR / SYS
+    }
+}
+
+impl Arm7Tdmi {
+    pub fn new() -> Self {
+        Self {
+            ctx: CpuContext::default(),
+            banked_r13: [0; 6],
+            banked_r14: [0; 6],
+            banked_spsr: [0; 6],
+            fiq_r8_12: [0; 5],
+            usr_r8_12: [0; 5],
+        }
+    }
+
+    /// Initializes CPU post-BIOS state directly at GBA cartridge entry (0x0800_0000).
+    pub fn reset_skip_bios(&mut self) {
+        self.ctx = CpuContext::default();
+        self.ctx.r[13] = 0x0300_7F00;
+        self.ctx.r[15] = 0x0800_0000;
+        self.ctx.cpsr = MODE_SYS;
+        self.banked_r13 = [
+            0x0300_7F00,
+            0x0300_7F00,
+            0x0300_7FA0,
+            0x0300_7FE0,
+            0x0300_7F00,
+            0x0300_7F00,
+        ];
+        self.banked_r14 = [0; 6];
+        self.banked_spsr = [MODE_SYS; 6];
+    }
+
+    #[inline(always)]
+    pub fn is_thumb(&self) -> bool {
+        (self.ctx.cpsr & FLAG_T) != 0
+    }
+
+    fn switch_mode(&mut self, new_mode: u32) {
+        let old_idx = mode_bank_idx(self.ctx.cpsr);
+        let new_idx = mode_bank_idx(new_mode);
+        if old_idx != new_idx {
+            self.banked_r13[old_idx] = self.ctx.r[13];
+            self.banked_r14[old_idx] = self.ctx.r[14];
+            if old_idx == 1 {
+                self.fiq_r8_12.copy_from_slice(&self.ctx.r[8..13]);
+                self.ctx.r[8..13].copy_from_slice(&self.usr_r8_12);
+            } else if new_idx == 1 {
+                self.usr_r8_12.copy_from_slice(&self.ctx.r[8..13]);
+                self.ctx.r[8..13].copy_from_slice(&self.fiq_r8_12);
+            }
+            self.ctx.r[13] = self.banked_r13[new_idx];
+            self.ctx.r[14] = self.banked_r14[new_idx];
+        }
+        self.ctx.cpsr = (self.ctx.cpsr & !0x1F) | (new_mode & 0x1F);
+    }
+
+    fn set_cpsr(&mut self, val: u32) {
+        self.switch_mode(val & 0x1F);
+        self.ctx.cpsr = val;
+    }
+
+    fn spsr(&self) -> u32 {
+        let idx = mode_bank_idx(self.ctx.cpsr);
+        if idx == 0 {
+            self.ctx.cpsr
+        } else {
+            self.banked_spsr[idx]
+        }
+    }
+
+    fn set_spsr(&mut self, val: u32) {
+        let idx = mode_bank_idx(self.ctx.cpsr);
+        if idx != 0 {
+            self.banked_spsr[idx] = val;
+        }
+    }
+
+    pub fn trigger_irq(&mut self, bus: &mut GbaBus) {
+        if (self.ctx.cpsr & FLAG_I) != 0 || !bus.pending_irq() {
+            return;
+        }
+        bus.halted = false;
+        let old_cpsr = self.ctx.cpsr;
+        let ret_addr = self.ctx.r[15].wrapping_add(4);
+        self.switch_mode(MODE_IRQ);
+        self.banked_spsr[2] = old_cpsr;
+        self.ctx.r[14] = ret_addr;
+        self.ctx.cpsr = (self.ctx.cpsr & !FLAG_T) | FLAG_I;
+        self.ctx.r[15] = 0x0000_0018;
+    }
+
+    #[inline(always)]
+    fn check_cond(&self, cond: u32) -> bool {
+        let cpsr = self.ctx.cpsr;
+        let n = (cpsr & FLAG_N) != 0;
+        let z = (cpsr & FLAG_Z) != 0;
+        let c = (cpsr & FLAG_C) != 0;
+        let v = (cpsr & FLAG_V) != 0;
+        match cond & 0xF {
+            0x0 => z,
+            0x1 => !z,
+            0x2 => c,
+            0x3 => !c,
+            0x4 => n,
+            0x5 => !n,
+            0x6 => v,
+            0x7 => !v,
+            0x8 => c && !z,
+            0x9 => !c || z,
+            0xA => n == v,
+            0xB => n != v,
+            0xC => !z && (n == v),
+            0xD => z || (n != v),
+            0xE => true,
+            _ => false,
+        }
+    }
+
+    #[inline(always)]
+    fn set_nz(&mut self, res: u32) {
+        self.ctx.cpsr = (self.ctx.cpsr & !(FLAG_N | FLAG_Z))
+            | (if (res & 0x8000_0000) != 0 { FLAG_N } else { 0 })
+            | (if res == 0 { FLAG_Z } else { 0 });
+    }
+
+    #[inline(always)]
+    fn set_c(&mut self, carry: bool) {
+        if carry {
+            self.ctx.cpsr |= FLAG_C;
+        } else {
+            self.ctx.cpsr &= !FLAG_C;
+        }
+    }
+
+    #[inline(always)]
+    fn set_v(&mut self, ovf: bool) {
+        if ovf {
+            self.ctx.cpsr |= FLAG_V;
+        } else {
+            self.ctx.cpsr &= !FLAG_V;
+        }
+    }
+
+    #[inline(always)]
+    fn alu_add(&mut self, a: u32, b: u32, carry_in: u32, set_flags: bool) -> u32 {
+        let sum = (a as u64) + (b as u64) + (carry_in as u64);
+        let res = sum as u32;
+        if set_flags {
+            self.set_nz(res);
+            self.set_c(sum > 0xFFFF_FFFF);
+            let ovf = (!(a ^ b) & (a ^ res) & 0x8000_0000) != 0;
+            self.set_v(ovf);
+        }
+        res
+    }
+
+    #[inline(always)]
+    fn alu_sub(&mut self, a: u32, b: u32, borrow: u32, set_flags: bool) -> u32 {
+        let sub = (b as u64) + (borrow as u64);
+        let res = (a as u64).wrapping_sub(sub) as u32;
+        if set_flags {
+            self.set_nz(res);
+            self.set_c((a as u64) >= sub);
+            let ovf = ((a ^ b) & (a ^ res) & 0x8000_0000) != 0;
+            self.set_v(ovf);
+        }
+        res
+    }
+
+    pub fn step(&mut self, bus: &mut GbaBus) -> u32 {
+        if bus.pending_irq() && (self.ctx.cpsr & FLAG_I) == 0 {
+            self.trigger_irq(bus);
+            return 4;
+        }
+        if bus.halted {
+            return 8;
+        }
+        if self.is_thumb() {
+            self.step_thumb(bus)
+        } else {
+            self.step_arm(bus)
+        }
+    }
+
+    fn barrel_shift(&self, val: u32, shift_type: u32, amount: u32, reg_shift: bool) -> (u32, bool) {
+        let old_c = (self.ctx.cpsr & FLAG_C) != 0;
+        if reg_shift {
+            if amount == 0 {
+                return (val, old_c);
+            }
+            match shift_type {
+                0 => {
+                    if amount < 32 {
+                        (val << amount, ((val >> (32 - amount)) & 1) != 0)
+                    } else if amount == 32 {
+                        (0, (val & 1) != 0)
+                    } else {
+                        (0, false)
+                    }
+                }
+                1 => {
+                    if amount < 32 {
+                        (val >> amount, ((val >> (amount - 1)) & 1) != 0)
+                    } else if amount == 32 {
+                        (0, (val & 0x8000_0000) != 0)
+                    } else {
+                        (0, false)
+                    }
+                }
+                2 => {
+                    if amount < 32 {
+                        (
+                            ((val as i32) >> amount) as u32,
+                            ((val >> (amount - 1)) & 1) != 0,
+                        )
+                    } else {
+                        let sign = (val & 0x8000_0000) != 0;
+                        (if sign { 0xFFFF_FFFF } else { 0 }, sign)
+                    }
+                }
+                _ => {
+                    let amt = amount & 31;
+                    if amt == 0 {
+                        (val, (val & 0x8000_0000) != 0)
+                    } else {
+                        let res = val.rotate_right(amt);
+                        (res, (res & 0x8000_0000) != 0)
+                    }
+                }
+            }
+        } else {
+            match shift_type {
+                0 => {
+                    if amount == 0 {
+                        (val, old_c)
+                    } else {
+                        (val << amount, ((val >> (32 - amount)) & 1) != 0)
+                    }
+                }
+                1 => {
+                    if amount == 0 {
+                        (0, (val & 0x8000_0000) != 0)
+                    } else {
+                        (val >> amount, ((val >> (amount - 1)) & 1) != 0)
+                    }
+                }
+                2 => {
+                    if amount == 0 {
+                        let sign = (val & 0x8000_0000) != 0;
+                        (if sign { 0xFFFF_FFFF } else { 0 }, sign)
+                    } else {
+                        (
+                            ((val as i32) >> amount) as u32,
+                            ((val >> (amount - 1)) & 1) != 0,
+                        )
+                    }
+                }
+                _ => {
+                    if amount == 0 {
+                        // RRX
+                        let res = (u32::from(old_c) << 31) | (val >> 1);
+                        (res, (val & 1) != 0)
+                    } else {
+                        let res = val.rotate_right(amount);
+                        (res, (res & 0x8000_0000) != 0)
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_reg_arm(&self, idx: usize, pc_plus8: u32) -> u32 {
+        if idx == 15 { pc_plus8 } else { self.ctx.r[idx] }
+    }
+
+    fn step_arm(&mut self, bus: &mut GbaBus) -> u32 {
+        let pc = self.ctx.r[15] & !3;
+        let op = bus.read32(pc);
+        self.ctx.r[15] = pc.wrapping_add(4);
+        let pc8 = pc.wrapping_add(8);
+
+        if !self.check_cond(op >> 28) {
+            return 1;
+        }
+
+        // Branch and Exchange (BX)
+        if (op & 0x0FFF_FFF0) == 0x012F_FF10 {
+            let rm = (op & 0xF) as usize;
+            let target = self.read_reg_arm(rm, pc8);
+            if (target & 1) != 0 {
+                self.ctx.cpsr |= FLAG_T;
+                self.ctx.r[15] = target & !1;
+            } else {
+                self.ctx.cpsr &= !FLAG_T;
+                self.ctx.r[15] = target & !3;
+            }
+            return 3;
+        }
+
+        // Software Interrupt (SWI)
+        if (op & 0x0F00_0000) == 0x0F00_0000 {
+            let comment = ((op >> 16) & 0xFF) as u8;
+            self.handle_swi(comment, bus);
+            return 6;
+        }
+
+        // Branch / Branch with Link (B / BL)
+        if (op & 0x0E00_0000) == 0x0A00_0000 {
+            if (op & 0x0100_0000) != 0 {
+                self.ctx.r[14] = pc.wrapping_add(4);
+            }
+            let signed = (((op & 0x00FF_FFFF) << 8) as i32) >> 6;
+            self.ctx.r[15] = pc8.wrapping_add(signed as u32) & !3;
+            return 3;
+        }
+
+        // Block Data Transfer (LDM / STM)
+        if (op & 0x0E00_0000) == 0x0800_0000 {
+            return self.arm_block_transfer(op, pc8, bus);
+        }
+
+        // Single Data Transfer (LDR / STR / LDRB / STRB)
+        if (op & 0x0C00_0000) == 0x0400_0000 {
+            return self.arm_single_transfer(op, pc8, bus);
+        }
+
+        // Multiply / Multiply-Long / SWP / Halfword-Signed Data Transfer
+        if (op & 0x0E00_0000) == 0x0000_0000 && (op & 0x0000_0090) == 0x0000_0090 {
+            if (op & 0x0FC0_00F0) == 0x0000_0090 {
+                // MUL / MLA
+                let acc = (op & (1 << 21)) != 0;
+                let set_flags = (op & (1 << 20)) != 0;
+                let rd = ((op >> 16) & 0xF) as usize;
+                let rn = ((op >> 12) & 0xF) as usize;
+                let rs = ((op >> 8) & 0xF) as usize;
+                let rm = (op & 0xF) as usize;
+                let mut res = self.ctx.r[rm].wrapping_mul(self.ctx.r[rs]);
+                if acc {
+                    res = res.wrapping_add(self.ctx.r[rn]);
+                }
+                self.ctx.r[rd] = res;
+                if set_flags {
+                    self.set_nz(res);
+                }
+                return 3;
+            }
+            if (op & 0x0F80_00F0) == 0x0080_0090 {
+                // UMULL / UMLAL / SMULL / SMLAL
+                let signed = (op & (1 << 22)) != 0;
+                let acc = (op & (1 << 21)) != 0;
+                let set_flags = (op & (1 << 20)) != 0;
+                let rd_hi = ((op >> 16) & 0xF) as usize;
+                let rd_lo = ((op >> 12) & 0xF) as usize;
+                let rs = ((op >> 8) & 0xF) as usize;
+                let rm = (op & 0xF) as usize;
+                let mut res: u64 = if signed {
+                    (self.ctx.r[rm] as i32 as i64).wrapping_mul(self.ctx.r[rs] as i32 as i64) as u64
+                } else {
+                    (self.ctx.r[rm] as u64).wrapping_mul(self.ctx.r[rs] as u64)
+                };
+                if acc {
+                    let prev = ((self.ctx.r[rd_hi] as u64) << 32) | (self.ctx.r[rd_lo] as u64);
+                    res = res.wrapping_add(prev);
+                }
+                self.ctx.r[rd_lo] = res as u32;
+                self.ctx.r[rd_hi] = (res >> 32) as u32;
+                if set_flags {
+                    self.ctx.cpsr = (self.ctx.cpsr & !(FLAG_N | FLAG_Z))
+                        | (if (res & (1u64 << 63)) != 0 { FLAG_N } else { 0 })
+                        | (if res == 0 { FLAG_Z } else { 0 });
+                }
+                return 4;
+            }
+            if (op & 0x0FB0_0FF0) == 0x0100_0090 {
+                // SWP / SWPB
+                let byte = (op & (1 << 22)) != 0;
+                let rn = ((op >> 16) & 0xF) as usize;
+                let rd = ((op >> 12) & 0xF) as usize;
+                let rm = (op & 0xF) as usize;
+                let addr = self.ctx.r[rn];
+                if byte {
+                    let old = bus.read8(addr) as u32;
+                    bus.write8(addr, self.ctx.r[rm] as u8);
+                    self.ctx.r[rd] = old;
+                } else {
+                    let old = bus.read32(addr).rotate_right((addr & 3) * 8);
+                    bus.write32(addr, self.ctx.r[rm]);
+                    self.ctx.r[rd] = old;
+                }
+                return 4;
+            }
+            return self.arm_halfword_transfer(op, pc8, bus);
+        }
+
+        // MRS / MSR
+        if (op & 0x0FBF_0FFF) == 0x010F_0000 {
+            let use_spsr = (op & (1 << 22)) != 0;
+            let rd = ((op >> 12) & 0xF) as usize;
+            self.ctx.r[rd] = if use_spsr { self.spsr() } else { self.ctx.cpsr };
+            return 1;
+        }
+        if (op & 0x0DB0_F000) == 0x0120_F000 && ((op & (1 << 25)) != 0 || (op & 0x0000_0FF0) == 0) {
+            let use_spsr = (op & (1 << 22)) != 0;
+            let imm = (op & (1 << 25)) != 0;
+            let val = if imm {
+                let rot = ((op >> 8) & 0xF) * 2;
+                (op & 0xFF).rotate_right(rot)
+            } else {
+                self.ctx.r[(op & 0xF) as usize]
+            };
+            let mut mask = 0u32;
+            if (op & (1 << 16)) != 0 {
+                mask |= 0x0000_00FF;
+            }
+            if (op & (1 << 17)) != 0 {
+                mask |= 0x0000_FF00;
+            }
+            if (op & (1 << 18)) != 0 {
+                mask |= 0x00FF_0000;
+            }
+            if (op & (1 << 19)) != 0 {
+                mask |= 0xFF00_0000;
+            }
+            if use_spsr {
+                let s = (self.spsr() & !mask) | (val & mask);
+                self.set_spsr(s);
+            } else {
+                let c = (self.ctx.cpsr & !mask) | (val & mask);
+                self.set_cpsr(c);
+            }
+            return 1;
+        }
+
+        // ARM Data Processing
+        if (op & 0x0C00_0000) == 0x0000_0000 {
+            return self.arm_data_processing(op, pc8);
+        }
+
+        1
+    }
+
+    fn arm_data_processing(&mut self, op: u32, pc8: u32) -> u32 {
+        let imm = (op & (1 << 25)) != 0;
+        let opcode = (op >> 21) & 0xF;
+        let s = (op & (1 << 20)) != 0;
+        let rn_idx = ((op >> 16) & 0xF) as usize;
+        let rd_idx = ((op >> 12) & 0xF) as usize;
+
+        let (op2, shifter_carry) = if imm {
+            let rot = ((op >> 8) & 0xF) * 2;
+            let v = (op & 0xFF).rotate_right(rot);
+            let c = if rot == 0 {
+                (self.ctx.cpsr & FLAG_C) != 0
+            } else {
+                (v & 0x8000_0000) != 0
+            };
+            (v, c)
+        } else {
+            let rm_idx = (op & 0xF) as usize;
+            let reg_shift = (op & (1 << 4)) != 0;
+            let rm_val = if rm_idx == 15 {
+                if reg_shift { pc8.wrapping_add(4) } else { pc8 }
+            } else {
+                self.ctx.r[rm_idx]
+            };
+            let stype = (op >> 5) & 3;
+            let amt = if reg_shift {
+                self.ctx.r[((op >> 8) & 0xF) as usize] & 0xFF
+            } else {
+                (op >> 7) & 0x1F
+            };
+            self.barrel_shift(rm_val, stype, amt, reg_shift)
+        };
+
+        let rn = if rn_idx == 15 {
+            if !imm && (op & (1 << 4)) != 0 {
+                pc8.wrapping_add(4)
+            } else {
+                pc8
+            }
+        } else {
+            self.ctx.r[rn_idx]
+        };
+
+        let old_c = u32::from((self.ctx.cpsr & FLAG_C) != 0);
+        let update_flags = s && rd_idx != 15;
+        let mut write_rd = true;
+        let res = match opcode {
+            0x0 => {
+                let r = rn & op2;
+                if update_flags {
+                    self.set_nz(r);
+                    self.set_c(shifter_carry);
+                }
+                r
+            }
+            0x1 => {
+                let r = rn ^ op2;
+                if update_flags {
+                    self.set_nz(r);
+                    self.set_c(shifter_carry);
+                }
+                r
+            }
+            0x2 => self.alu_sub(rn, op2, 0, update_flags),
+            0x3 => self.alu_sub(op2, rn, 0, update_flags),
+            0x4 => self.alu_add(rn, op2, 0, update_flags),
+            0x5 => self.alu_add(rn, op2, old_c, update_flags),
+            0x6 => self.alu_sub(rn, op2, 1 - old_c, update_flags),
+            0x7 => self.alu_sub(op2, rn, 1 - old_c, update_flags),
+            0x8 => {
+                write_rd = false;
+                let r = rn & op2;
+                self.set_nz(r);
+                self.set_c(shifter_carry);
+                r
+            }
+            0x9 => {
+                write_rd = false;
+                let r = rn ^ op2;
+                self.set_nz(r);
+                self.set_c(shifter_carry);
+                r
+            }
+            0xA => {
+                write_rd = false;
+                self.alu_sub(rn, op2, 0, true)
+            }
+            0xB => {
+                write_rd = false;
+                self.alu_add(rn, op2, 0, true)
+            }
+            0xC => {
+                let r = rn | op2;
+                if update_flags {
+                    self.set_nz(r);
+                    self.set_c(shifter_carry);
+                }
+                r
+            }
+            0xD => {
+                if update_flags {
+                    self.set_nz(op2);
+                    self.set_c(shifter_carry);
+                }
+                op2
+            }
+            0xE => {
+                let r = rn & !op2;
+                if update_flags {
+                    self.set_nz(r);
+                    self.set_c(shifter_carry);
+                }
+                r
+            }
+            _ => {
+                let r = !op2;
+                if update_flags {
+                    self.set_nz(r);
+                    self.set_c(shifter_carry);
+                }
+                r
+            }
+        };
+
+        if write_rd {
+            if rd_idx == 15 {
+                if s {
+                    let spsr = self.spsr();
+                    self.set_cpsr(spsr);
+                }
+                self.ctx.r[15] = if self.is_thumb() { res & !1 } else { res & !3 };
+                return 3;
+            } else {
+                self.ctx.r[rd_idx] = res;
+            }
+        }
+        1
+    }
+
+    fn arm_single_transfer(&mut self, op: u32, pc8: u32, bus: &mut GbaBus) -> u32 {
+        let reg_off = (op & (1 << 25)) != 0;
+        let pre = (op & (1 << 24)) != 0;
+        let up = (op & (1 << 23)) != 0;
+        let byte = (op & (1 << 22)) != 0;
+        let writeback = (op & (1 << 21)) != 0;
+        let load = (op & (1 << 20)) != 0;
+        let rn = ((op >> 16) & 0xF) as usize;
+        let rd = ((op >> 12) & 0xF) as usize;
+
+        let offset = if reg_off {
+            let rm = self.ctx.r[(op & 0xF) as usize];
+            let stype = (op >> 5) & 3;
+            let amt = (op >> 7) & 0x1F;
+            self.barrel_shift(rm, stype, amt, false).0
+        } else {
+            op & 0xFFF
+        };
+
+        let base = self.read_reg_arm(rn, pc8);
+        let eff = if up {
+            base.wrapping_add(offset)
+        } else {
+            base.wrapping_sub(offset)
+        };
+        let addr = if pre { eff } else { base };
+
+        if load {
+            let val = if byte {
+                bus.read8(addr) as u32
+            } else {
+                bus.read32(addr).rotate_right((addr & 3) * 8)
+            };
+            if (!pre || writeback) && rn != rd {
+                self.ctx.r[rn] = eff;
+            }
+            self.ctx.r[rd] = if rd == 15 { val & !3 } else { val };
+        } else {
+            let val = if rd == 15 {
+                pc8.wrapping_add(4)
+            } else {
+                self.ctx.r[rd]
+            };
+            if byte {
+                bus.write8(addr, val as u8);
+            } else {
+                bus.write32(addr, val);
+            }
+            if !pre || writeback {
+                self.ctx.r[rn] = eff;
+            }
+        }
+        3
+    }
+
+    fn arm_halfword_transfer(&mut self, op: u32, pc8: u32, bus: &mut GbaBus) -> u32 {
+        let pre = (op & (1 << 24)) != 0;
+        let up = (op & (1 << 23)) != 0;
+        let imm = (op & (1 << 22)) != 0;
+        let writeback = (op & (1 << 21)) != 0;
+        let load = (op & (1 << 20)) != 0;
+        let rn = ((op >> 16) & 0xF) as usize;
+        let rd = ((op >> 12) & 0xF) as usize;
+        let sh = (op >> 5) & 3;
+
+        let offset = if imm {
+            ((op >> 4) & 0xF0) | (op & 0x0F)
+        } else {
+            self.ctx.r[(op & 0xF) as usize]
+        };
+
+        let base = self.read_reg_arm(rn, pc8);
+        let eff = if up {
+            base.wrapping_add(offset)
+        } else {
+            base.wrapping_sub(offset)
+        };
+        let addr = if pre { eff } else { base };
+
+        if load {
+            let val = match sh {
+                1 => {
+                    let v = bus.read16(addr) as u32;
+                    if (addr & 1) != 0 {
+                        v.rotate_right(8)
+                    } else {
+                        v
+                    }
+                }
+                2 => bus.read8(addr) as i8 as i32 as u32,
+                3 => {
+                    if (addr & 1) != 0 {
+                        bus.read8(addr) as i8 as i32 as u32
+                    } else {
+                        bus.read16(addr) as i16 as i32 as u32
+                    }
+                }
+                _ => 0,
+            };
+            if (!pre || writeback) && rn != rd {
+                self.ctx.r[rn] = eff;
+            }
+            self.ctx.r[rd] = val;
+        } else if sh == 1 {
+            let val = if rd == 15 {
+                pc8.wrapping_add(4)
+            } else {
+                self.ctx.r[rd]
+            };
+            bus.write16(addr, val as u16);
+            if !pre || writeback {
+                self.ctx.r[rn] = eff;
+            }
+        }
+        3
+    }
+
+    fn arm_block_transfer(&mut self, op: u32, pc8: u32, bus: &mut GbaBus) -> u32 {
+        let pre = (op & (1 << 24)) != 0;
+        let up = (op & (1 << 23)) != 0;
+        let psr_force = (op & (1 << 22)) != 0;
+        let writeback = (op & (1 << 21)) != 0;
+        let load = (op & (1 << 20)) != 0;
+        let rn = ((op >> 16) & 0xF) as usize;
+        let rlist = op & 0xFFFF;
+        let count = rlist.count_ones();
+        if count == 0 {
+            return 2;
+        }
+
+        let base = self.ctx.r[rn];
+        let mut addr = if up {
+            if pre { base.wrapping_add(4) } else { base }
+        } else if pre {
+            base.wrapping_sub(count * 4)
+        } else {
+            base.wrapping_sub(count * 4).wrapping_add(4)
+        };
+        let final_base = if up {
+            base.wrapping_add(count * 4)
+        } else {
+            base.wrapping_sub(count * 4)
+        };
+
+        if load {
+            if writeback && (rlist & (1 << rn)) == 0 {
+                self.ctx.r[rn] = final_base;
+            }
+            for reg in 0..16usize {
+                if (rlist & (1 << reg)) != 0 {
+                    let v = bus.read32(addr);
+                    addr = addr.wrapping_add(4);
+                    if reg == 15 {
+                        if psr_force {
+                            let spsr = self.spsr();
+                            self.set_cpsr(spsr);
+                        }
+                        self.ctx.r[15] = if self.is_thumb() { v & !1 } else { v & !3 };
+                    } else {
+                        self.ctx.r[reg] = v;
+                    }
+                }
+            }
+        } else {
+            for (reg, &val_reg) in self.ctx.r.iter().enumerate() {
+                if (rlist & (1 << reg)) != 0 {
+                    let v = if reg == 15 {
+                        pc8.wrapping_add(4)
+                    } else {
+                        val_reg
+                    };
+                    bus.write32(addr, v);
+                    addr = addr.wrapping_add(4);
+                }
+            }
+            if writeback {
+                self.ctx.r[rn] = final_base;
+            }
+        }
+        2 + count
+    }
+
+    fn step_thumb(&mut self, bus: &mut GbaBus) -> u32 {
+        let pc = self.ctx.r[15] & !1;
+        let op = bus.read16(pc);
+        self.ctx.r[15] = pc.wrapping_add(2);
+        let pc4 = pc.wrapping_add(4);
+
+        match op >> 13 {
+            // Format 1 & 2: Move shifted register / Add / Subtract
+            0b000 => {
+                let rd = (op & 7) as usize;
+                let rs = ((op >> 3) & 7) as usize;
+                if (op & 0x1800) == 0x1800 {
+                    let imm = (op & 0x0400) != 0;
+                    let sub = (op & 0x0200) != 0;
+                    let rn_or_imm = ((op >> 6) & 7) as u32;
+                    let rhs = if imm {
+                        rn_or_imm
+                    } else {
+                        self.ctx.r[rn_or_imm as usize]
+                    };
+                    let lhs = self.ctx.r[rs];
+                    self.ctx.r[rd] = if sub {
+                        self.alu_sub(lhs, rhs, 0, true)
+                    } else {
+                        self.alu_add(lhs, rhs, 0, true)
+                    };
+                } else {
+                    let stype = ((op >> 11) & 3) as u32;
+                    let amt = ((op >> 6) & 0x1F) as u32;
+                    let (res, c) = self.barrel_shift(self.ctx.r[rs], stype, amt, false);
+                    self.ctx.r[rd] = res;
+                    self.set_nz(res);
+                    self.set_c(c);
+                }
+                1
+            }
+            // Format 3: MOV / CMP / ADD / SUB immediate
+            0b001 => {
+                let rd = ((op >> 8) & 7) as usize;
+                let imm = (op & 0xFF) as u32;
+                match (op >> 11) & 3 {
+                    0 => {
+                        self.ctx.r[rd] = imm;
+                        self.set_nz(imm);
+                    }
+                    1 => {
+                        self.alu_sub(self.ctx.r[rd], imm, 0, true);
+                    }
+                    2 => {
+                        self.ctx.r[rd] = self.alu_add(self.ctx.r[rd], imm, 0, true);
+                    }
+                    _ => {
+                        self.ctx.r[rd] = self.alu_sub(self.ctx.r[rd], imm, 0, true);
+                    }
+                }
+                1
+            }
+            // Formats 4, 5, 6, 7, 8
+            0b010 => {
+                if (op & 0xFC00) == 0x4000 {
+                    // Format 4: ALU operations
+                    let rd = (op & 7) as usize;
+                    let rs = ((op >> 3) & 7) as usize;
+                    let a = self.ctx.r[rd];
+                    let b = self.ctx.r[rs];
+                    let old_c = u32::from((self.ctx.cpsr & FLAG_C) != 0);
+                    match (op >> 6) & 0xF {
+                        0x0 => {
+                            let r = a & b;
+                            self.ctx.r[rd] = r;
+                            self.set_nz(r);
+                        }
+                        0x1 => {
+                            let r = a ^ b;
+                            self.ctx.r[rd] = r;
+                            self.set_nz(r);
+                        }
+                        0x2 => {
+                            let (r, c) = self.barrel_shift(a, 0, b & 0xFF, true);
+                            self.ctx.r[rd] = r;
+                            self.set_nz(r);
+                            self.set_c(c);
+                        }
+                        0x3 => {
+                            let (r, c) = self.barrel_shift(a, 1, b & 0xFF, true);
+                            self.ctx.r[rd] = r;
+                            self.set_nz(r);
+                            self.set_c(c);
+                        }
+                        0x4 => {
+                            let (r, c) = self.barrel_shift(a, 2, b & 0xFF, true);
+                            self.ctx.r[rd] = r;
+                            self.set_nz(r);
+                            self.set_c(c);
+                        }
+                        0x5 => self.ctx.r[rd] = self.alu_add(a, b, old_c, true),
+                        0x6 => self.ctx.r[rd] = self.alu_sub(a, b, 1 - old_c, true),
+                        0x7 => {
+                            let (r, c) = self.barrel_shift(a, 3, b & 0xFF, true);
+                            self.ctx.r[rd] = r;
+                            self.set_nz(r);
+                            self.set_c(c);
+                        }
+                        0x8 => self.set_nz(a & b),
+                        0x9 => self.ctx.r[rd] = self.alu_sub(0, b, 0, true),
+                        0xA => {
+                            self.alu_sub(a, b, 0, true);
+                        }
+                        0xB => {
+                            self.alu_add(a, b, 0, true);
+                        }
+                        0xC => {
+                            let r = a | b;
+                            self.ctx.r[rd] = r;
+                            self.set_nz(r);
+                        }
+                        0xD => {
+                            let r = a.wrapping_mul(b);
+                            self.ctx.r[rd] = r;
+                            self.set_nz(r);
+                        }
+                        0xE => {
+                            let r = a & !b;
+                            self.ctx.r[rd] = r;
+                            self.set_nz(r);
+                        }
+                        _ => {
+                            let r = !b;
+                            self.ctx.r[rd] = r;
+                            self.set_nz(r);
+                        }
+                    }
+                    1
+                } else if (op & 0xFC00) == 0x4400 {
+                    // Format 5: Hi register ops / BX
+                    let h1 = ((op >> 7) & 1) as usize;
+                    let h2 = ((op >> 6) & 1) as usize;
+                    let rd = ((op & 7) as usize) | (h1 << 3);
+                    let rs = (((op >> 3) & 7) as usize) | (h2 << 3);
+                    let rhs = if rs == 15 { pc4 } else { self.ctx.r[rs] };
+                    match (op >> 8) & 3 {
+                        0 => {
+                            let lhs = if rd == 15 { pc4 } else { self.ctx.r[rd] };
+                            let v = lhs.wrapping_add(rhs);
+                            self.ctx.r[rd] = if rd == 15 { v & !1 } else { v };
+                        }
+                        1 => {
+                            let lhs = if rd == 15 { pc4 } else { self.ctx.r[rd] };
+                            self.alu_sub(lhs, rhs, 0, true);
+                        }
+                        2 => {
+                            self.ctx.r[rd] = if rd == 15 { rhs & !1 } else { rhs };
+                        }
+                        _ => {
+                            if (rhs & 1) != 0 {
+                                self.ctx.cpsr |= FLAG_T;
+                                self.ctx.r[15] = rhs & !1;
+                            } else {
+                                self.ctx.cpsr &= !FLAG_T;
+                                self.ctx.r[15] = rhs & !3;
+                            }
+                            return 3;
+                        }
+                    }
+                    1
+                } else if (op & 0xF800) == 0x4800 {
+                    // Format 6: PC-relative load
+                    let rd = ((op >> 8) & 7) as usize;
+                    let addr = (pc4 & !3).wrapping_add(((op & 0xFF) as u32) << 2);
+                    self.ctx.r[rd] = bus.read32(addr);
+                    3
+                } else {
+                    // Format 7 & 8: Load/store with register offset
+                    let rd = (op & 7) as usize;
+                    let rb = ((op >> 3) & 7) as usize;
+                    let ro = ((op >> 6) & 7) as usize;
+                    let addr = self.ctx.r[rb].wrapping_add(self.ctx.r[ro]);
+                    match (op >> 9) & 7 {
+                        0b000 => bus.write32(addr, self.ctx.r[rd]),
+                        0b001 => bus.write16(addr, self.ctx.r[rd] as u16),
+                        0b010 => bus.write8(addr, self.ctx.r[rd] as u8),
+                        0b011 => self.ctx.r[rd] = bus.read8(addr) as i8 as i32 as u32,
+                        0b100 => self.ctx.r[rd] = bus.read32(addr).rotate_right((addr & 3) * 8),
+                        0b101 => {
+                            let v = bus.read16(addr) as u32;
+                            self.ctx.r[rd] = if (addr & 1) != 0 {
+                                v.rotate_right(8)
+                            } else {
+                                v
+                            };
+                        }
+                        0b110 => self.ctx.r[rd] = bus.read8(addr) as u32,
+                        _ => {
+                            self.ctx.r[rd] = if (addr & 1) != 0 {
+                                bus.read8(addr) as i8 as i32 as u32
+                            } else {
+                                bus.read16(addr) as i16 as i32 as u32
+                            };
+                        }
+                    }
+                    3
+                }
+            }
+            // Format 9: Load/store with immediate offset
+            0b011 => {
+                let rd = (op & 7) as usize;
+                let rb = ((op >> 3) & 7) as usize;
+                let off = ((op >> 6) & 0x1F) as u32;
+                let byte = (op & 0x1000) != 0;
+                let load = (op & 0x0800) != 0;
+                let addr = self.ctx.r[rb].wrapping_add(if byte { off } else { off << 2 });
+                match (byte, load) {
+                    (false, false) => bus.write32(addr, self.ctx.r[rd]),
+                    (false, true) => self.ctx.r[rd] = bus.read32(addr).rotate_right((addr & 3) * 8),
+                    (true, false) => bus.write8(addr, self.ctx.r[rd] as u8),
+                    (true, true) => self.ctx.r[rd] = bus.read8(addr) as u32,
+                }
+                3
+            }
+            // Format 10 & 11: Halfword load/store & SP-relative load/store
+            0b100 => {
+                if (op & 0xF000) == 0x8000 {
+                    let rd = (op & 7) as usize;
+                    let rb = ((op >> 3) & 7) as usize;
+                    let off = (((op >> 6) & 0x1F) as u32) << 1;
+                    let addr = self.ctx.r[rb].wrapping_add(off);
+                    if (op & 0x0800) != 0 {
+                        let v = bus.read16(addr) as u32;
+                        self.ctx.r[rd] = if (addr & 1) != 0 {
+                            v.rotate_right(8)
+                        } else {
+                            v
+                        };
+                    } else {
+                        bus.write16(addr, self.ctx.r[rd] as u16);
+                    }
+                } else {
+                    let rd = ((op >> 8) & 7) as usize;
+                    let addr = self.ctx.r[13].wrapping_add(((op & 0xFF) as u32) << 2);
+                    if (op & 0x0800) != 0 {
+                        self.ctx.r[rd] = bus.read32(addr).rotate_right((addr & 3) * 8);
+                    } else {
+                        bus.write32(addr, self.ctx.r[rd]);
+                    }
+                }
+                3
+            }
+            // Format 12, 13, 14: Load address, Add offset to SP, PUSH / POP
+            0b101 => {
+                if (op & 0xF000) == 0xA000 {
+                    let rd = ((op >> 8) & 7) as usize;
+                    let off = ((op & 0xFF) as u32) << 2;
+                    self.ctx.r[rd] = if (op & 0x0800) != 0 {
+                        self.ctx.r[13].wrapping_add(off)
+                    } else {
+                        (pc4 & !3).wrapping_add(off)
+                    };
+                    1
+                } else if (op & 0xFF00) == 0xB000 {
+                    let off = ((op & 0x7F) as u32) << 2;
+                    if (op & 0x0080) != 0 {
+                        self.ctx.r[13] = self.ctx.r[13].wrapping_sub(off);
+                    } else {
+                        self.ctx.r[13] = self.ctx.r[13].wrapping_add(off);
+                    }
+                    1
+                } else {
+                    let pop = (op & 0x0800) != 0;
+                    let r_bit = (op & 0x0100) != 0;
+                    let rlist = op & 0xFF;
+                    if pop {
+                        let mut sp = self.ctx.r[13];
+                        for (reg, slot) in self.ctx.r.iter_mut().enumerate().take(8) {
+                            if (rlist & (1 << reg)) != 0 {
+                                *slot = bus.read32(sp);
+                                sp = sp.wrapping_add(4);
+                            }
+                        }
+                        if r_bit {
+                            self.ctx.r[15] = bus.read32(sp) & !1;
+                            sp = sp.wrapping_add(4);
+                        }
+                        self.ctx.r[13] = sp;
+                    } else {
+                        let count = rlist.count_ones() + u32::from(r_bit);
+                        let mut sp = self.ctx.r[13].wrapping_sub(count * 4);
+                        self.ctx.r[13] = sp;
+                        for (reg, &val_reg) in self.ctx.r.iter().enumerate().take(8) {
+                            if (rlist & (1 << reg)) != 0 {
+                                bus.write32(sp, val_reg);
+                                sp = sp.wrapping_add(4);
+                            }
+                        }
+                        if r_bit {
+                            bus.write32(sp, self.ctx.r[14]);
+                        }
+                    }
+                    3
+                }
+            }
+            // Format 15, 16, 17: LDMIA/STMIA, Conditional branch, SWI
+            0b110 => {
+                if (op & 0xF000) == 0xC000 {
+                    let load = (op & 0x0800) != 0;
+                    let rb = ((op >> 8) & 7) as usize;
+                    let rlist = op & 0xFF;
+                    let mut addr = self.ctx.r[rb];
+                    for (reg, slot) in self.ctx.r.iter_mut().enumerate().take(8) {
+                        if (rlist & (1 << reg)) != 0 {
+                            if load {
+                                *slot = bus.read32(addr);
+                            } else {
+                                bus.write32(addr, *slot);
+                            }
+                            addr = addr.wrapping_add(4);
+                        }
+                    }
+                    if !load || (rlist & (1 << rb)) == 0 {
+                        self.ctx.r[rb] = addr;
+                    }
+                    3
+                } else if (op & 0xFF00) == 0xDF00 {
+                    self.handle_swi((op & 0xFF) as u8, bus);
+                    6
+                } else {
+                    let cond = ((op >> 8) & 0xF) as u32;
+                    if self.check_cond(cond) {
+                        let off = ((op & 0xFF) as i8 as i32) << 1;
+                        self.ctx.r[15] = pc4.wrapping_add(off as u32) & !1;
+                        3
+                    } else {
+                        1
+                    }
+                }
+            }
+            // Format 18 & 19: Unconditional branch & Long branch with link (BL)
+            _ => {
+                if (op & 0xF800) == 0xE000 {
+                    let raw = (op & 0x07FF) as u32;
+                    let off = (((raw << 21) as i32) >> 20) as u32;
+                    self.ctx.r[15] = pc4.wrapping_add(off) & !1;
+                    3
+                } else if (op & 0xF800) == 0xF000 {
+                    // BL prefix: LR = PC + 4 + (sign_ext(imm11) << 12)
+                    let raw = (op & 0x07FF) as u32;
+                    let off = (((raw << 21) as i32) >> 9) as u32;
+                    self.ctx.r[14] = pc4.wrapping_add(off);
+                    1
+                } else if (op & 0xF800) == 0xF800 {
+                    // BL suffix
+                    let next_pc = self.ctx.r[15];
+                    let target = self.ctx.r[14].wrapping_add(((op & 0x07FF) as u32) << 1);
+                    self.ctx.r[14] = next_pc | 1;
+                    self.ctx.r[15] = target & !1;
+                    3
+                } else {
+                    1
+                }
+            }
+        }
+    }
+
+    fn handle_swi(&mut self, swi: u8, bus: &mut GbaBus) {
+        match swi {
+            0x00 => {
+                // SoftReset
+                let flag = bus.read8(0x0300_7FFA);
+                self.reset_skip_bios();
+                self.ctx.r[15] = if flag != 0 { 0x0200_0000 } else { 0x0800_0000 };
+            }
+            0x01 => {
+                // RegisterRamReset
+                let flags = self.ctx.r[0];
+                if (flags & 0x01) != 0 {
+                    bus.ewram.fill(0);
+                }
+                if (flags & 0x02) != 0 {
+                    let len = bus.iwram.len() - 0x200;
+                    bus.iwram[..len].fill(0);
+                }
+                if (flags & 0x04) != 0 {
+                    bus.pram.fill(0);
+                }
+                if (flags & 0x08) != 0 {
+                    bus.vram.fill(0);
+                    bus.dirty_vram_mask = 0x00FF_FFFF;
+                }
+                if (flags & 0x10) != 0 {
+                    bus.oam.fill(0);
+                }
+            }
+            0x02 => {
+                // Halt
+                bus.halted = true;
+            }
+            0x04 | 0x05 => {
+                // IntrWait / VBlankIntrWait
+                let wait_mask = if swi == 0x05 {
+                    1u16
+                } else {
+                    self.ctx.r[1] as u16
+                };
+                let discard = swi == 0x05 || self.ctx.r[0] != 0;
+                bus.ime = 1;
+                let bios_if = bus.read16(0x0300_7FF8);
+                if discard {
+                    bus.write16(0x0300_7FF8, bios_if & !wait_mask);
+                    bus.halted = true;
+                } else if (bios_if & wait_mask) == 0 {
+                    bus.halted = true;
+                } else {
+                    bus.write16(0x0300_7FF8, bios_if & !wait_mask);
+                }
+            }
+            0x06 => {
+                let (q, r, aq) = swi_div(self.ctx.r[0] as i32, self.ctx.r[1] as i32);
+                self.ctx.r[0] = q as u32;
+                self.ctx.r[1] = r as u32;
+                self.ctx.r[3] = aq;
+            }
+            0x07 => {
+                let (q, r, aq) = swi_div(self.ctx.r[1] as i32, self.ctx.r[0] as i32);
+                self.ctx.r[0] = q as u32;
+                self.ctx.r[1] = r as u32;
+                self.ctx.r[3] = aq;
+            }
+            0x08 => {
+                self.ctx.r[0] = swi_sqrt(self.ctx.r[0]);
+            }
+            0x09 => {
+                self.ctx.r[0] = swi_arctan(self.ctx.r[0] as i32) as i32 as u32;
+            }
+            0x0A => {
+                self.ctx.r[0] = swi_arctan2(self.ctx.r[0] as i16, self.ctx.r[1] as i16) as u32;
+            }
+            0x0B | 0x0C => {
+                // CpuSet / CpuFastSet
+                let mut src = self.ctx.r[0];
+                let mut dst = self.ctx.r[1];
+                let ctrl = self.ctx.r[2];
+                let fixed_src = (ctrl & (1 << 24)) != 0;
+                let word_32 = swi == 0x0C || (ctrl & (1 << 26)) != 0;
+                let mut count = ctrl & 0x001F_FFFF;
+                if swi == 0x0C {
+                    count = (count + 7) & !7;
+                }
+                if word_32 {
+                    let fill_val = bus.read32(src);
+                    for _ in 0..count {
+                        let v = if fixed_src { fill_val } else { bus.read32(src) };
+                        bus.write32(dst, v);
+                        if !fixed_src {
+                            src = src.wrapping_add(4);
+                        }
+                        dst = dst.wrapping_add(4);
+                    }
+                } else {
+                    let fill_val = bus.read16(src);
+                    for _ in 0..count {
+                        let v = if fixed_src { fill_val } else { bus.read16(src) };
+                        bus.write16(dst, v);
+                        if !fixed_src {
+                            src = src.wrapping_add(2);
+                        }
+                        dst = dst.wrapping_add(2);
+                    }
+                }
+            }
+            0x0E => {
+                // BgAffineSet
+                let mut src = self.ctx.r[0];
+                let mut dst = self.ctx.r[1];
+                let count = self.ctx.r[2];
+                for _ in 0..count {
+                    let ox = bus.read32(src) as i32;
+                    let oy = bus.read32(src + 4) as i32;
+                    let dx = bus.read16(src + 8) as i16 as i32;
+                    let dy = bus.read16(src + 10) as i16 as i32;
+                    let sx = bus.read16(src + 12) as i16 as i32;
+                    let sy = bus.read16(src + 14) as i16 as i32;
+                    let angle = bus.read16(src + 16);
+                    let (sin_a, cos_a) = bios_sin_cos_q8(angle);
+                    let pa = (cos_a * sx) >> 8;
+                    let pb = (-sin_a * sx) >> 8;
+                    let pc = (sin_a * sy) >> 8;
+                    let pd = (cos_a * sy) >> 8;
+                    let rx = ox - (pa * dx + pb * dy);
+                    let ry = oy - (pc * dx + pd * dy);
+                    bus.write16(dst, pa as u16);
+                    bus.write16(dst + 2, pb as u16);
+                    bus.write16(dst + 4, pc as u16);
+                    bus.write16(dst + 6, pd as u16);
+                    bus.write32(dst + 8, rx as u32);
+                    bus.write32(dst + 12, ry as u32);
+                    src = src.wrapping_add(20);
+                    dst = dst.wrapping_add(16);
+                }
+            }
+            0x0F => {
+                // ObjAffineSet
+                let mut src = self.ctx.r[0];
+                let mut dst = self.ctx.r[1];
+                let count = self.ctx.r[2];
+                let stride = self.ctx.r[3];
+                for _ in 0..count {
+                    let sx = bus.read16(src) as i16 as i32;
+                    let sy = bus.read16(src + 2) as i16 as i32;
+                    let angle = bus.read16(src + 4);
+                    let (sin_a, cos_a) = bios_sin_cos_q8(angle);
+                    let pa = (cos_a * sx) >> 8;
+                    let pb = (-sin_a * sx) >> 8;
+                    let pc = (sin_a * sy) >> 8;
+                    let pd = (cos_a * sy) >> 8;
+                    bus.write16(dst, pa as u16);
+                    bus.write16(dst + stride, pb as u16);
+                    bus.write16(dst + stride * 2, pc as u16);
+                    bus.write16(dst + stride * 3, pd as u16);
+                    src = src.wrapping_add(8);
+                    dst = dst.wrapping_add(stride * 4);
+                }
+            }
+            0x11 | 0x12 => {
+                // LZ77UnCompWram (8-bit writes) / LZ77UnCompVram (16-bit writes)
+                let src_addr = self.ctx.r[0];
+                let dst_addr = self.ctx.r[1];
+                let hdr = bus.read32(src_addr);
+                let out_len = ((hdr >> 8) & 0x00FF_FFFF) as usize;
+                if out_len > 0 && out_len <= 128 * 1024 {
+                    // Read bounded source window (max 2x output + 64 bytes)
+                    let src_cap = (out_len * 2 + 64).min(256 * 1024);
+                    let mut src_buf = vec![0u8; src_cap];
+                    for (i, b) in src_buf.iter_mut().enumerate() {
+                        *b = bus.read8(src_addr.wrapping_add(i as u32));
+                    }
+                    let mut dst_buf = vec![0u8; out_len];
+                    if let Some(written) = lz77_decompress_to_slice(&src_buf, &mut dst_buf) {
+                        if swi == 0x12 {
+                            for i in (0..written).step_by(2) {
+                                let lo = dst_buf[i] as u16;
+                                let hi = dst_buf.get(i + 1).copied().unwrap_or(0) as u16;
+                                bus.write16(dst_addr.wrapping_add(i as u32), lo | (hi << 8));
+                            }
+                        } else {
+                            for (i, &b) in dst_buf[..written].iter().enumerate() {
+                                bus.write8(dst_addr.wrapping_add(i as u32), b);
+                            }
+                        }
+                    }
+                }
+            }
+            0x14 | 0x15 => {
+                // RLUnCompWram / RLUnCompVram
+                let src_addr = self.ctx.r[0];
+                let dst_addr = self.ctx.r[1];
+                let hdr = bus.read32(src_addr);
+                let out_len = ((hdr >> 8) & 0x00FF_FFFF) as usize;
+                if out_len > 0 && out_len <= 128 * 1024 {
+                    let src_cap = (out_len * 2 + 64).min(256 * 1024);
+                    let mut src_buf = vec![0u8; src_cap];
+                    for (i, b) in src_buf.iter_mut().enumerate() {
+                        *b = bus.read8(src_addr.wrapping_add(i as u32));
+                    }
+                    let mut dst_buf = vec![0u8; out_len];
+                    if let Some(written) = rl_decompress_to_slice(&src_buf, &mut dst_buf) {
+                        if swi == 0x15 {
+                            for i in (0..written).step_by(2) {
+                                let lo = dst_buf[i] as u16;
+                                let hi = dst_buf.get(i + 1).copied().unwrap_or(0) as u16;
+                                bus.write16(dst_addr.wrapping_add(i as u32), lo | (hi << 8));
+                            }
+                        } else {
+                            for (i, &b) in dst_buf[..written].iter().enumerate() {
+                                bus.write8(dst_addr.wrapping_add(i as u32), b);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gba::bus::RomBacking;
+
+    #[test]
+    fn arm_switches_to_thumb_and_runs_alu_and_swi_div() {
+        let mut rom = alloc::vec![0u8; 0x200];
+        rom[0..4].copy_from_slice(&0xE3A0_0408u32.to_le_bytes());
+        rom[4..8].copy_from_slice(&0xE280_0021u32.to_le_bytes());
+        rom[8..12].copy_from_slice(&0xE12F_FF10u32.to_le_bytes());
+
+        rom[0x20..0x22].copy_from_slice(&0x2064u16.to_le_bytes());
+        rom[0x22..0x24].copy_from_slice(&0x2107u16.to_le_bytes());
+        rom[0x24..0x26].copy_from_slice(&0xDF06u16.to_le_bytes());
+
+        let mut bus = GbaBus::new(RomBacking::InMemory(rom));
+        let mut cpu = Arm7Tdmi::new();
+        cpu.reset_skip_bios();
+
+        for _ in 0..6 {
+            cpu.step(&mut bus);
+        }
+
+        assert_ne!(cpu.ctx.cpsr & FLAG_T, 0);
+        assert_eq!(cpu.ctx.r[0], 14);
+        assert_eq!(cpu.ctx.r[1], 2);
+        assert_eq!(cpu.ctx.r[3], 14);
+    }
+}

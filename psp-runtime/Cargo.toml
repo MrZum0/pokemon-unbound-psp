@@ -1,0 +1,18 @@
+[package]
+name = "unbound-psp-runtime"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["MrZum0"]
+repository = "https://github.com/MrZum0/pokemon-unbound-psp"
+description = "Native Sony PSP kernel-mode runtime for Pokemon Unbound using AndrewAltimit/rust-psp, Media Engine (MIST), VME DSP, 4MB EDRAM, GE double-lists, VFPU, and MIPS Allegrex dynarec"
+
+[dependencies]
+psp = { git = "https://github.com/AndrewAltimit/rust-psp", tag = "v1.1.2", features = ["kernel"] }
+unbound-core = { path = "../crates/unbound-core", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

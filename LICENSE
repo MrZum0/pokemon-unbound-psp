@@ -1,0 +1,38 @@
+MIT License
+
+Copyright (c) 2027 MrZum0
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+Third-Party Attributions & Adapted Hardware Knowledge:
+
+- mcidclan (m-c/d, m-cid) — MIT License
+  PSP Media Engine Custom Core (me-core-mapper / vme-lib / dmacplus),
+  PSP Media Engine MIST (Media Engine Injected Syscall using Transfer),
+  and PSP 4MB EDRAM unlock (edram-0x400000).
+- AndrewAltimit & overdrivenpotato — MIT License
+  rust-psp (Modernized Rust SDK for Sony PSP homebrew, kernel mode, ME, GU/GUM, VFPU).
+- TheMrIron2 (Daniel Welch)
+  PSP Survival Guide (optimisation.html) hardware optimization guidance.
+- JustKidding23
+  Pokemon-FireRed-PSP UX & native PSP standalone packaging inspiration.
+- ShoshinFauteux (GBAdhoc)
+  Dual-core PSP Media Engine GBA PPU rendering pipeline inspiration.

@@ -1,0 +1,259 @@
+//! Pure no_std GBA hardware core + MIPS Allegrex dynarec + ME-ready PPU + VME-ready APU.
+
+pub mod apu;
+pub mod arm7tdmi;
+pub mod bios_hle;
+pub mod bus;
+pub mod flash;
+pub mod mips_dynarec;
+pub mod ppu;
+pub mod rtc;
+
+use crate::pak::BlockHint;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use apu::GbaApu;
+use arm7tdmi::Arm7Tdmi;
+use bus::{GbaBus, IRQ_HBLANK, IRQ_VBLANK, IRQ_VCOUNT, RomBacking};
+use mips_dynarec::MipsDynarec;
+use ppu::{GBA_HEIGHT, PpuFrameSnapshot, render_frame_abgr1555};
+use rtc::RtcDateTime;
+
+const CYCLES_VISIBLE: u32 = 960;
+const CYCLES_HBLANK: u32 = 272;
+const TOTAL_SCANLINES: u16 = 228;
+
+/// GBA keypad bitmask (active high here; converted to active-low KEYINPUT automatically).
+pub mod key {
+    pub const A: u16 = 1 << 0;
+    pub const B: u16 = 1 << 1;
+    pub const SELECT: u16 = 1 << 2;
+    pub const START: u16 = 1 << 3;
+    pub const RIGHT: u16 = 1 << 4;
+    pub const LEFT: u16 = 1 << 5;
+    pub const UP: u16 = 1 << 6;
+    pub const DOWN: u16 = 1 << 7;
+    pub const R: u16 = 1 << 8;
+    pub const L: u16 = 1 << 9;
+}
+
+pub struct GbaSystem {
+    pub cpu: Arm7Tdmi,
+    pub bus: GbaBus,
+    pub dynarec: MipsDynarec,
+    pub frame_count: u64,
+    pub dynarec_enabled: bool,
+    last_iwram_gen: u32,
+}
+
+impl GbaSystem {
+    pub fn new(rom: RomBacking, hints: &[BlockHint]) -> Self {
+        let mut bus = GbaBus::new(rom);
+        bus.reset();
+        let mut cpu = Arm7Tdmi::new();
+        cpu.reset_skip_bios();
+        let mut dynarec = MipsDynarec::new(128 * 1024);
+        dynarec.seed_hints(hints);
+        Self {
+            cpu,
+            bus,
+            dynarec,
+            frame_count: 0,
+            dynarec_enabled: true,
+            last_iwram_gen: 0,
+        }
+    }
+
+    pub fn set_keys(&mut self, pressed_mask: u16) {
+        self.bus.keyinput = (!pressed_mask) & 0x03FF;
+    }
+
+    pub fn set_rtc_time(&mut self, now: RtcDateTime) {
+        self.bus.rtc.set_time(now);
+    }
+
+    pub fn load_save(&mut self, save_bytes: &[u8]) {
+        self.bus.flash.load_save(save_bytes);
+    }
+
+    pub fn save_bytes(&self) -> &[u8] {
+        self.bus.flash.as_bytes()
+    }
+
+    pub fn save_dirty(&self) -> bool {
+        self.bus.flash.is_dirty()
+    }
+
+    pub fn clear_save_dirty(&mut self) {
+        self.bus.flash.clear_dirty();
+    }
+
+    pub fn apu(&self) -> &GbaApu {
+        &self.bus.apu
+    }
+
+    pub fn apu_mut(&mut self) -> &mut GbaApu {
+        &mut self.bus.apu
+    }
+
+    fn run_cycles(&mut self, target_cycles: u32, flush_icache: Option<fn(*const u32, usize)>) {
+        let mut ran = 0u32;
+        while ran < target_cycles {
+            if self.bus.iwram_generation != self.last_iwram_gen {
+                self.last_iwram_gen = self.bus.iwram_generation;
+                if (self.cpu.ctx.r[15] >> 24) == 0x03 {
+                    self.dynarec.invalidate_all();
+                }
+            }
+
+            if self.bus.halted {
+                if self.bus.pending_irq() {
+                    self.cpu.trigger_irq(&mut self.bus);
+                } else {
+                    let rem = target_cycles - ran;
+                    self.bus.step_timers(rem);
+                    self.bus.apu.step_cycles(rem);
+                    break;
+                }
+            }
+
+            // Native MIPS Allegrex JIT fast path for hot ROM Thumb ALU basic blocks on PSP hardware
+            #[cfg(target_os = "psp")]
+            if self.dynarec_enabled
+                && self.cpu.is_thumb()
+                && !self.bus.pending_irq()
+                && (self.cpu.ctx.r[15] >> 24) == 0x08
+            {
+                let pc = self.cpu.ctx.r[15] & !1;
+                let block_opt = if let Some(b) = self.dynarec.lookup(pc) {
+                    Some(b)
+                } else if self.dynarec.is_hinted(pc) || (pc & 0xF) == 0 {
+                    let mut preview = [0u16; 16];
+                    for (i, slot) in preview.iter_mut().enumerate() {
+                        *slot = self.bus.read16(pc.wrapping_add((i as u32) * 2));
+                    }
+                    let compiled = self.dynarec.compile_thumb_block(pc, &preview);
+                    if let (Some(blk), Some(sync_fn)) = (compiled, flush_icache) {
+                        sync_fn(self.dynarec.block_ptr(&blk), blk.word_len * 4);
+                    }
+                    compiled
+                } else {
+                    None
+                };
+
+                if let Some(blk) = block_opt {
+                    let step_c =
+                        unsafe { self.dynarec.execute_native_psp(&blk, &mut self.cpu.ctx) };
+                    ran = ran.saturating_add(step_c);
+                    self.bus.step_timers(step_c);
+                    self.bus.apu.step_cycles(step_c);
+                    continue;
+                }
+            }
+
+            let _ = flush_icache;
+            let step_c = self.cpu.step(&mut self.bus);
+            ran = ran.saturating_add(step_c);
+            self.bus.step_timers(step_c);
+            self.bus.apu.step_cycles(step_c);
+        }
+    }
+
+    /// Runs one complete GBA frame (228 scanlines) with an optional PSP I-Cache sync hook
+    /// and captures a cache-aligned `PpuFrameSnapshot` ready for the Media Engine.
+    pub fn step_frame_into_snapshot_with_sync(
+        &mut self,
+        snap: &mut PpuFrameSnapshot,
+        flush_icache: Option<fn(*const u32, usize)>,
+    ) {
+        for line in 0..TOTAL_SCANLINES {
+            self.bus.vcount = line;
+
+            let lyc = (self.bus.dispstat >> 8) & 0xFF;
+            let vblank = (160..227).contains(&line);
+            self.bus.dispstat &= !0x0007;
+            if vblank {
+                self.bus.dispstat |= 0x0001;
+            }
+            if line == lyc {
+                self.bus.dispstat |= 0x0004;
+                if (self.bus.dispstat & 0x0020) != 0 {
+                    self.bus.raise_irq(IRQ_VCOUNT);
+                }
+            }
+
+            if line == 160 {
+                if (self.bus.dispstat & 0x0008) != 0 {
+                    self.bus.raise_irq(IRQ_VBLANK);
+                }
+                self.bus.run_vblank_dmas();
+            }
+
+            self.run_cycles(CYCLES_VISIBLE, flush_icache);
+
+            if (line as usize) < GBA_HEIGHT {
+                snap.lines[line as usize] = self.bus.lcd;
+            }
+
+            self.bus.dispstat |= 0x0002;
+            if (self.bus.dispstat & 0x0010) != 0 {
+                self.bus.raise_irq(IRQ_HBLANK);
+            }
+            if (line as usize) < GBA_HEIGHT {
+                self.bus.run_hblank_dmas();
+            }
+
+            self.run_cycles(CYCLES_HBLANK, flush_icache);
+        }
+
+        self.bus.sync_snapshot_memory(snap);
+        self.frame_count += 1;
+    }
+
+    /// Runs one complete GBA frame (228 scanlines) and captures a cache-aligned
+    /// `PpuFrameSnapshot` ready to dispatch to the PSP Media Engine or local renderer.
+    pub fn step_frame_into_snapshot(&mut self, snap: &mut PpuFrameSnapshot) {
+        self.step_frame_into_snapshot_with_sync(snap, None);
+    }
+
+    /// Convenience helper for single-core or host testing: steps a frame and renders ABGR1555.
+    pub fn step_frame_and_render(&mut self, snap: &mut PpuFrameSnapshot, out_fb: &mut [u16]) {
+        self.step_frame_into_snapshot(snap);
+        render_frame_abgr1555(snap, out_fb);
+    }
+
+    pub fn from_in_memory_rom(rom: Vec<u8>, hints: &[BlockHint]) -> Box<Self> {
+        Box::new(Self::new(RomBacking::InMemory(rom), hints))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executes_real_arm_and_thumb_gba_rom_program_to_draw_mode3_pixels() {
+        let mut rom = alloc::vec![0u8; 0x1000];
+        let prog: [u32; 8] = [
+            0xE3A0_0301,
+            0xE3A0_1B01,
+            0xE381_1003,
+            0xE1C0_10B0,
+            0xE3A0_2406,
+            0xE3A0_301F,
+            0xE1C2_30B0,
+            0xEAFF_FFFE,
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            rom[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let mut gba = GbaSystem::from_in_memory_rom(rom, &[]);
+        let mut snap = PpuFrameSnapshot::boxed_new();
+        let mut fb = alloc::vec![0u16; ppu::GBA_WIDTH * ppu::GBA_HEIGHT];
+        gba.step_frame_and_render(&mut snap, &mut fb);
+
+        assert_eq!(fb[0], 0x801F);
+        assert_eq!(gba.frame_count, 1);
+    }
+}

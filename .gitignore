@@ -1,0 +1,16 @@
+/target
+/psp-runtime/target
+/out
+/dist
+*.gba
+*.ups
+*.sav
+*.sav.bak
+*.PBP
+*.pbp
+*.prx
+*.elf
+*.PAK
+*.pak
+.DS_Store
+Thumbs.db

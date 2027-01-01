@@ -1,0 +1,17 @@
+[package]
+name = "unbound-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "no_std GBA core, MIPS Allegrex dynarec, PPU/APU, RTC, Flash1M, and UNBOUND.PAK format shared by host tools and the native PSP runtime"
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+
+[lints]
+workspace = true
