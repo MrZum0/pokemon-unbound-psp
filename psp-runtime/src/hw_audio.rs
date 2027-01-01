@@ -93,7 +93,11 @@ unsafe extern "C" fn audio_thread_entry(_args: usize, _argp: *mut c_void) -> i32
             }
         }
 
-        let _ = ch.output_blocking(AUDIO_VOLUME_MAX as i32, &out);
+        if ch.output_blocking(AUDIO_VOLUME_MAX as i32, &out).is_err() {
+            unsafe {
+                sys::sceKernelDelayThread(10_000);
+            }
+        }
     }
 
     0

@@ -31,6 +31,17 @@ pub enum Command {
     Drives,
     /// Export the procedural Borrius app icon PNG (used by desktop packaging)
     ExportIcon(ExportIconArgs),
+    /// Verify a compiled PSP EBOOT.PBP has valid single-LOAD PRX section alignment and user mode
+    VerifyEboot(VerifyEbootArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct VerifyEbootArgs {
+    /// Path to EBOOT.PBP to validate
+    pub path: PathBuf,
+    /// Allow kernel-mode PRX modules (disabled by default to catch Partition 1 OOM regressions)
+    #[arg(long, default_value_t = false)]
+    pub allow_kernel: bool,
 }
 
 #[derive(Debug, Args)]
@@ -291,6 +302,17 @@ pub fn run_cli_command(cmd: Command) -> Result<()> {
             }
             Ok(())
         }
+        Command::VerifyEboot(args) => {
+            let bytes = std::fs::read(&args.path)
+                .with_context(|| format!("failed to read {}", args.path.display()))?;
+            psp_pack::pbp::validate_eboot_prx_layout(&bytes, !args.allow_kernel)
+                .with_context(|| format!("PRX layout check failed for {}", args.path.display()))?;
+            println!(
+                "OK: {} passed PRX ELF layout verification",
+                args.path.display()
+            );
+            Ok(())
+        }
     }
 }
 
@@ -355,5 +377,16 @@ mod tests {
         };
         assert!(args.icns);
         assert_eq!(args.out, PathBuf::from("AppIcon.icns"));
+    }
+
+    #[test]
+    fn cli_parses_verify_eboot_command() {
+        let cli = Cli::try_parse_from(["unbound-psp-builder", "verify-eboot", "EBOOT.PBP"])
+            .expect("parse verify-eboot");
+        let Command::VerifyEboot(args) = cli.command.unwrap() else {
+            panic!("expected verify-eboot");
+        };
+        assert!(!args.allow_kernel);
+        assert_eq!(args.path, PathBuf::from("EBOOT.PBP"));
     }
 }

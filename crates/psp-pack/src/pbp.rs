@@ -14,6 +14,22 @@ pub enum PbpError {
     BadMagic,
     #[error("invalid or non-monotonic PBP section offsets")]
     InvalidOffsets,
+    #[error("invalid PSP PRX ELF header or program header")]
+    InvalidPrxElf,
+    #[error(
+        "PRX section alignment mismatch (section {section_index} addr={vaddr:#x} off={offset:#x} align={align}, expected off={expected_offset:#x})"
+    )]
+    MisalignedPrxSection {
+        section_index: usize,
+        vaddr: u32,
+        offset: u32,
+        align: u32,
+        expected_offset: u32,
+    },
+    #[error("PRX PT_LOAD filesz ({filesz:#x}) overlaps .bss at {bss_vaddr:#x}")]
+    BssOverwrittenByFileData { filesz: u32, bss_vaddr: u32 },
+    #[error("PRX module is flagged as kernel-mode (p_paddr={paddr:#x})")]
+    UnexpectedKernelMode { paddr: u32 },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -102,9 +118,179 @@ impl PbpSections {
     }
 }
 
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    let slice = bytes.get(off..off + 2)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let slice = bytes.get(off..off + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Validates a PSP PRX ELF's single-LOAD layout invariants.
+///
+/// `prxgen` merges all `PT_LOAD` segments into one segment starting at `p_offset` (`0x120`,
+/// `p_align = 0x10`) with `p_vaddr = 0`. If any `SHF_ALLOC` section has alignment > `p_align`
+/// (e.g., `#[repr(C, align(64))]` on a `static`), `lld` shifts `.data`/`.bss` file offsets by
+/// `±0x20` bytes relative to `p_offset + sh_addr`, silently corrupting `.data` and causing
+/// `p_filesz` to overwrite the start of `.bss` (`psp::alloc_impl::HEAP`).
+pub fn validate_prx_elf_layout(elf: &[u8], require_user_mode: bool) -> Result<(), PbpError> {
+    if elf.len() < 52 || &elf[0..4] != b"\x7fELF" || elf[4] != 1 || elf[5] != 1 {
+        return Err(PbpError::InvalidPrxElf);
+    }
+
+    let e_type = read_u16_le(elf, 16).ok_or(PbpError::InvalidPrxElf)?;
+    let e_machine = read_u16_le(elf, 18).ok_or(PbpError::InvalidPrxElf)?;
+    if e_type != 0xFFA0 || e_machine != 8 {
+        return Err(PbpError::InvalidPrxElf);
+    }
+
+    let e_phoff = read_u32_le(elf, 28).ok_or(PbpError::InvalidPrxElf)? as usize;
+    let e_shoff = read_u32_le(elf, 32).ok_or(PbpError::InvalidPrxElf)? as usize;
+    let e_phentsize = read_u16_le(elf, 42).ok_or(PbpError::InvalidPrxElf)? as usize;
+    let e_phnum = read_u16_le(elf, 44).ok_or(PbpError::InvalidPrxElf)? as usize;
+    let e_shentsize = read_u16_le(elf, 46).ok_or(PbpError::InvalidPrxElf)? as usize;
+    let e_shnum = read_u16_le(elf, 48).ok_or(PbpError::InvalidPrxElf)? as usize;
+
+    if e_phnum == 0 || e_phentsize < 32 || e_shentsize < 40 {
+        return Err(PbpError::InvalidPrxElf);
+    }
+
+    let p_type = read_u32_le(elf, e_phoff).ok_or(PbpError::InvalidPrxElf)?;
+    let p_offset = read_u32_le(elf, e_phoff + 4).ok_or(PbpError::InvalidPrxElf)?;
+    let p_vaddr = read_u32_le(elf, e_phoff + 8).ok_or(PbpError::InvalidPrxElf)?;
+    let p_paddr = read_u32_le(elf, e_phoff + 12).ok_or(PbpError::InvalidPrxElf)?;
+    let p_filesz = read_u32_le(elf, e_phoff + 16).ok_or(PbpError::InvalidPrxElf)?;
+    let p_memsz = read_u32_le(elf, e_phoff + 20).ok_or(PbpError::InvalidPrxElf)?;
+    let p_align = read_u32_le(elf, e_phoff + 28).ok_or(PbpError::InvalidPrxElf)?;
+
+    if p_type != 1 || p_vaddr != 0 || p_filesz > p_memsz {
+        return Err(PbpError::InvalidPrxElf);
+    }
+    if require_user_mode && (p_paddr & 0x8000_0000) != 0 {
+        return Err(PbpError::UnexpectedKernelMode { paddr: p_paddr });
+    }
+
+    const SHT_NOBITS: u32 = 8;
+    const SHF_ALLOC: u32 = 0x2;
+
+    for i in 0..e_shnum {
+        let base = e_shoff
+            .checked_add(i.checked_mul(e_shentsize).ok_or(PbpError::InvalidPrxElf)?)
+            .ok_or(PbpError::InvalidPrxElf)?;
+        let sh_type = read_u32_le(elf, base + 4).ok_or(PbpError::InvalidPrxElf)?;
+        let sh_flags = read_u32_le(elf, base + 8).ok_or(PbpError::InvalidPrxElf)?;
+        let sh_addr = read_u32_le(elf, base + 12).ok_or(PbpError::InvalidPrxElf)?;
+        let sh_offset = read_u32_le(elf, base + 16).ok_or(PbpError::InvalidPrxElf)?;
+        let sh_size = read_u32_le(elf, base + 20).ok_or(PbpError::InvalidPrxElf)?;
+        let sh_addralign = read_u32_le(elf, base + 32).ok_or(PbpError::InvalidPrxElf)?;
+
+        if (sh_flags & SHF_ALLOC) == 0 {
+            continue;
+        }
+
+        let expected_offset = p_offset
+            .checked_add(sh_addr)
+            .ok_or(PbpError::InvalidPrxElf)?;
+        if sh_offset != expected_offset || (p_align > 0 && sh_addralign > p_align) {
+            return Err(PbpError::MisalignedPrxSection {
+                section_index: i,
+                vaddr: sh_addr,
+                offset: sh_offset,
+                align: sh_addralign,
+                expected_offset,
+            });
+        }
+
+        if sh_type == SHT_NOBITS {
+            if p_filesz > sh_addr {
+                return Err(PbpError::BssOverwrittenByFileData {
+                    filesz: p_filesz,
+                    bss_vaddr: sh_addr,
+                });
+            }
+            if sh_addr.saturating_add(sh_size) > p_memsz {
+                return Err(PbpError::InvalidPrxElf);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Unpacks an `EBOOT.PBP` and validates its embedded `DATA.PSP` PRX ELF layout.
+pub fn validate_eboot_prx_layout(
+    pbp_bytes: &[u8],
+    require_user_mode: bool,
+) -> Result<(), PbpError> {
+    let sections = PbpSections::unpack(pbp_bytes)?;
+    validate_prx_elf_layout(&sections.data_psp, require_user_mode)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_synthetic_prx_elf(
+        p_paddr: u32,
+        p_filesz: u32,
+        p_memsz: u32,
+        data_off: u32,
+        data_align: u32,
+        bss_off: u32,
+    ) -> Vec<u8> {
+        let mut elf = vec![0u8; 0x300];
+        // ELF32 little-endian header (52 bytes)
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 1; // ELFCLASS32
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&0xFFA0u16.to_le_bytes()); // ET_PSP_PRX
+        elf[18..20].copy_from_slice(&8u16.to_le_bytes()); // EM_MIPS
+        elf[28..32].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
+        elf[32..36].copy_from_slice(&0x180u32.to_le_bytes()); // e_shoff
+        elf[42..44].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
+        elf[44..46].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        elf[46..48].copy_from_slice(&40u16.to_le_bytes()); // e_shentsize
+        elf[48..50].copy_from_slice(&4u16.to_le_bytes()); // e_shnum
+
+        // PHDR[0] at offset 52 (32 bytes)
+        let ph = 52;
+        elf[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf[ph + 4..ph + 8].copy_from_slice(&0x120u32.to_le_bytes()); // p_offset
+        elf[ph + 8..ph + 12].copy_from_slice(&0u32.to_le_bytes()); // p_vaddr
+        elf[ph + 12..ph + 16].copy_from_slice(&p_paddr.to_le_bytes()); // p_paddr
+        elf[ph + 16..ph + 20].copy_from_slice(&p_filesz.to_le_bytes()); // p_filesz
+        elf[ph + 20..ph + 24].copy_from_slice(&p_memsz.to_le_bytes()); // p_memsz
+        elf[ph + 24..ph + 28].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        elf[ph + 28..ph + 32].copy_from_slice(&0x10u32.to_le_bytes()); // p_align
+
+        let write_sh = |buf: &mut [u8],
+                        idx: usize,
+                        sh_type: u32,
+                        flags: u32,
+                        addr: u32,
+                        off: u32,
+                        size: u32,
+                        align: u32| {
+            let base = 0x180 + idx * 40;
+            buf[base + 4..base + 8].copy_from_slice(&sh_type.to_le_bytes());
+            buf[base + 8..base + 12].copy_from_slice(&flags.to_le_bytes());
+            buf[base + 12..base + 16].copy_from_slice(&addr.to_le_bytes());
+            buf[base + 16..base + 20].copy_from_slice(&off.to_le_bytes());
+            buf[base + 20..base + 24].copy_from_slice(&size.to_le_bytes());
+            buf[base + 32..base + 36].copy_from_slice(&align.to_le_bytes());
+        };
+        // SHDR[0]: SHT_NULL
+        // SHDR[1]: .text (SHT_PROGBITS=1, SHF_ALLOC|EXEC=6)
+        write_sh(&mut elf, 1, 1, 6, 0x0, 0x120, 0x2FF68, 16);
+        // SHDR[2]: .data (SHT_PROGBITS=1, SHF_ALLOC|WRITE=3)
+        write_sh(&mut elf, 2, 1, 3, 0x2FF80, data_off, 0x8C, data_align);
+        // SHDR[3]: .bss (SHT_NOBITS=8, SHF_ALLOC|WRITE=3)
+        write_sh(&mut elf, 3, 8, 3, 0x30030, bss_off, 0xCE84, 16);
+        elf
+    }
 
     #[test]
     fn packs_and_unpacks_all_8_eboot_pbp_sections() {
@@ -123,5 +309,50 @@ mod tests {
         assert_eq!(&packed[0..4], b"\0PBP");
         let unpacked = PbpSections::unpack(&packed).expect("unpack pbp");
         assert_eq!(unpacked, sections);
+    }
+
+    #[test]
+    fn rejects_prx_with_misaligned_data_overwriting_bss() {
+        // Exact v0.1.2 failure geometry: align(64) static pushed .data to off=0x300c0 (vaddr+0x140)
+        // and filesz=0x30050 overlapped .bss at 0x30030 (corrupting rust-psp HEAP).
+        let bad_elf = build_synthetic_prx_elf(0x2B2B0, 0x30050, 0x3CED4, 0x300C0, 64, 0x30170);
+        let err = validate_prx_elf_layout(&bad_elf, true)
+            .expect_err("misaligned align(64) .data section must be rejected");
+        assert!(matches!(
+            err,
+            PbpError::MisalignedPrxSection {
+                section_index: 2,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_prx_where_filesz_overlaps_bss() {
+        let bad_elf = build_synthetic_prx_elf(0x2B2B0, 0x30050, 0x3CED4, 0x300A0, 16, 0x30150);
+        let err = validate_prx_elf_layout(&bad_elf, true)
+            .expect_err("filesz overlapping .bss must be rejected");
+        assert_eq!(
+            err,
+            PbpError::BssOverwrittenByFileData {
+                filesz: 0x30050,
+                bss_vaddr: 0x30030,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_kernel_mode_prx_when_user_mode_required() {
+        let kernel_elf =
+            build_synthetic_prx_elf(0x8002B2B0, 0x30030, 0x3CEB4, 0x300A0, 16, 0x30150);
+        let err = validate_prx_elf_layout(&kernel_elf, true)
+            .expect_err("kernel-mode PRX must be rejected when user mode required");
+        assert_eq!(err, PbpError::UnexpectedKernelMode { paddr: 0x8002B2B0 });
+    }
+
+    #[test]
+    fn accepts_properly_aligned_user_mode_prx_elf() {
+        let good_elf = build_synthetic_prx_elf(0x2B2B0, 0x30030, 0x3CEB4, 0x300A0, 16, 0x30150);
+        validate_prx_elf_layout(&good_elf, true).expect("aligned user-mode PRX should pass");
     }
 }

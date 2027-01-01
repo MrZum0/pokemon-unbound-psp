@@ -29,6 +29,32 @@ jobs:
         working-directory: psp-runtime
         run: cargo psp --release
 
+      - name: Verify PRX ELF single-LOAD alignment & user-mode invariants
+        run: |
+          python3 - << 'EOF'
+          import struct
+          data = open("psp-runtime/target/mipsel-sony-psp/release/EBOOT.PBP", "rb").read()
+          assert data[:4] == b"\x00PBP", "bad PBP magic"
+          offs = struct.unpack_from("<8I", data, 8)
+          elf = data[offs[6]:offs[7]]
+          assert elf[:4] == b"\x7fELF", "bad ELF magic"
+          e_type, e_mach = struct.unpack_from("<HH", elf, 16)
+          assert e_type == 0xFFA0 and e_mach == 8, f"unexpected PRX header {e_type:#x}/{e_mach}"
+          e_phoff, e_shoff = struct.unpack_from("<II", elf, 28)
+          e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from("<HHHH", elf, 42)
+          p_type, p_off, p_vaddr, p_paddr, p_filesz, p_memsz, _, p_align = struct.unpack_from("<8I", elf, e_phoff)
+          assert p_type == 1 and p_vaddr == 0 and (p_paddr & 0x80000000) == 0, "invalid user-mode PT_LOAD"
+          for i in range(e_shnum):
+              sh = struct.unpack_from("<10I", elf, e_shoff + i * e_shentsize)
+              sh_type, sh_flags, sh_addr, sh_off, sh_size, sh_align = sh[1], sh[2], sh[3], sh[4], sh[5], sh[8]
+              if sh_flags & 2:
+                  assert sh_off == p_off + sh_addr, f"section {i} offset {sh_off:#x} != {p_off + sh_addr:#x}"
+                  assert sh_align <= p_align, f"section {i} align {sh_align} > p_align {p_align}"
+                  if sh_type == 8:
+                      assert p_filesz <= sh_addr, f"filesz {p_filesz:#x} overlaps .bss at {sh_addr:#x}"
+          print(f"PRX ELF verified OK: filesz={p_filesz:#x}, memsz={p_memsz:#x}, align={p_align}")
+          EOF
+
       - name: Stage standalone PSP runtime artifact
         run: cp psp-runtime/target/mipsel-sony-psp/release/EBOOT.PBP unbound-psp-runtime-EBOOT.PBP
 
@@ -260,14 +286,15 @@ jobs:
             - **Linux (64-bit):** `Pokemon-Unbound-PSP-Builder-Linux-x86_64.AppImage` (`chmod +x` and run) or `Pokemon-Unbound-PSP-Builder-Linux-x86_64.tar.gz`
             - **Standalone PSP Runtime (for CLI/advanced users):** `unbound-psp-runtime-EBOOT.PBP`
 
-            ### Highlights & Performance Fixes in ${{ github.ref_name }}
-            - **Massive Emulation & Rendering Speedup:**
-              - Replaced `MipsDynarec`'s `O(N)` linear block scan + per-miss heap allocation with an `O(1)` direct-mapped lookup table, negative cache, and zero-allocation stack emitter.
-              - Rewrote the GBA PPU to use tile-batched 8-pixel scanline runs, bitmask tilemap wrapping (eliminating ~360,000 hardware integer divisions/frame), pre-converted ABGR1555 palettes, pre-filtered OAM sprites, and a priority-ordered Mode 0 fast path.
-              - Eliminated the redundant 96 KB VRAM copy and added single-pass active-160-row PSP swizzling (`256×160` = 80 KB instead of `512×256` = 256 KB in standard modes).
-              - Replaced per-instruction timer divisions with bitshifts + 64-cycle batched stepping, and added fast aligned instruction fetches (`fetch16`/`fetch32`).
-            - **Glitch-Free 44.1 kHz Audio Engine:**
-              - Dedicated background PSP audio thread + lock-free SPSC stereo ring buffer (with smooth anti-pop underrun decay) so audio output never stalls emulation.
-              - Increased per-frame audio batch from `512` → `1024` samples with exact 44,100 Hz Bresenham resampling (fixing the 226 dropped samples/frame truncation) and multi-overflow DirectSound FIFO stepping.
-            - **Cleaner Default Display:** Changed default display mode to aspect-accurate `Aspect408x272` (removing offscreen tilemap edge bars on intro/title screens; `SmartWide` remains available in Settings via `SELECT + △`).
-            - **Includes all `v0.1.1` fixes:** User-mode `SceKernelPrimaryUserPartition` (up to 52 MB `MEMSIZE=1` RAM, fixing `out of memory`), exact 10-byte GE vertex stride, zero-alloc streaming LZ77/RL, `VBlankIntrWait`, `MidiKey2Freq`, and PSP `✕`/`○` button prompts.
+            ### Fixes & Performance Highlights in ${{ github.ref_name }}
+            - **Fixed Immediate Launch Crash (`Invalid Memory Access` at `t=0s` in `v0.1.2`):**
+              - Root cause: `ScratchpadHotState` had `#[repr(C, align(64))]` on a `.data` static (`FALLBACK_HOT`). Because `prxgen` merges all `PT_LOAD` segments into a single segment at `p_offset = 0x120, p_align = 0x10`, `align(64)` forced `lld` to shift `.data`/`.bss` file offsets by `+0x20` bytes—causing `PT_LOAD.p_filesz` to overwrite `psp::alloc_impl::HEAP` at the start of `.bss` and crash on the very first allocation.
+              - Lowered `ScratchpadHotState` static alignment to `align(16)` (Scratchpad SRAM at `0x0001_0000` remains hardware-aligned), added audio-thread error backoff, and added automated PRX single-`PT_LOAD` section-alignment verification to both `psp-pack` (`verify-eboot`) and CI/Release builds so this class of bug can never recur.
+            - **Includes the full `v0.1.2` Performance & Audio Overhaul:**
+              - `O(1)` direct-mapped `MipsDynarec` lookup table + negative cache + zero-allocation stack emitter.
+              - Tile-batched 8-pixel scanline PPU with bitmask wrapping (eliminating ~360,000 hardware integer divisions/frame), pre-converted ABGR1555 palettes, pre-filtered OAM sprites, and a priority-ordered Mode 0 fast path.
+              - Zero double-copy VRAM + single-pass active-160-row PSP swizzling (`256×160` = 80 KB instead of 256 KB in standard modes).
+              - Bitshift timer prescalers + 64-cycle batched stepping + aligned `fetch16`/`fetch32` instruction fetches.
+              - Dedicated background PSP audio thread + lock-free SPSC stereo ring buffer with anti-pop underrun fade and exact 44,100 Hz Bresenham resampling (1024-sample frame batches, zero dropped samples).
+              - Aspect-accurate `Aspect408x272` default display mode (eliminating offscreen tilemap edge bars; `SmartWide` remains selectable via `SELECT + △`).
+            - **Includes all `v0.1.1` fixes:** User-mode `SceKernelPrimaryUserPartition` (up to 52 MB `MEMSIZE=1` RAM), exact 10-byte GE vertex stride, zero-alloc streaming LZ77/RL, `VBlankIntrWait`, `MidiKey2Freq`, and PSP `✕`/`○` button prompts.

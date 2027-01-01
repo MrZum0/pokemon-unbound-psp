@@ -63,6 +63,32 @@ jobs:
         working-directory: psp-runtime
         run: cargo psp --release
 
+      - name: Verify PRX ELF single-LOAD alignment & user-mode invariants
+        run: |
+          python3 - << 'EOF'
+          import struct, sys
+          data = open("psp-runtime/target/mipsel-sony-psp/release/EBOOT.PBP", "rb").read()
+          assert data[:4] == b"\x00PBP", "bad PBP magic"
+          offs = struct.unpack_from("<8I", data, 8)
+          elf = data[offs[6]:offs[7]]
+          assert elf[:4] == b"\x7fELF", "bad ELF magic"
+          e_type, e_mach = struct.unpack_from("<HH", elf, 16)
+          assert e_type == 0xFFA0 and e_mach == 8, f"unexpected PRX header {e_type:#x}/{e_mach}"
+          e_phoff, e_shoff = struct.unpack_from("<II", elf, 28)
+          e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from("<HHHH", elf, 42)
+          p_type, p_off, p_vaddr, p_paddr, p_filesz, p_memsz, _, p_align = struct.unpack_from("<8I", elf, e_phoff)
+          assert p_type == 1 and p_vaddr == 0 and (p_paddr & 0x80000000) == 0, "invalid user-mode PT_LOAD"
+          for i in range(e_shnum):
+              sh = struct.unpack_from("<10I", elf, e_shoff + i * e_shentsize)
+              sh_type, sh_flags, sh_addr, sh_off, sh_size, sh_align = sh[1], sh[2], sh[3], sh[4], sh[5], sh[8]
+              if sh_flags & 2:
+                  assert sh_off == p_off + sh_addr, f"section {i} offset {sh_off:#x} != {p_off + sh_addr:#x}"
+                  assert sh_align <= p_align, f"section {i} align {sh_align} > p_align {p_align}"
+                  if sh_type == 8:
+                      assert p_filesz <= sh_addr, f"filesz {p_filesz:#x} overlaps .bss at {sh_addr:#x}"
+          print(f"PRX ELF verified OK: filesz={p_filesz:#x}, memsz={p_memsz:#x}, align={p_align}")
+          EOF
+
       - name: Upload compiled PSP runtime EBOOT.PBP artifact
         uses: actions/upload-artifact@v4
         with:

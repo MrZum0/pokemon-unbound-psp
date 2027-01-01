@@ -10,7 +10,13 @@ const _SCRATCHPAD_SIZE_ASSERT: () =
 
 /// Hot per-frame telemetry & timing counters pinned in 16 KB Scratchpad SRAM
 /// to avoid polluting Allegrex's tiny 16 KB Data Cache during GBA execution.
-#[repr(C, align(64))]
+///
+/// NOTE: Keep static alignment `<= 16` (`align(16)`). `rust-psp`'s `prxgen` merges all
+/// `PT_LOAD` segments into a single segment at `p_offset = 0x120, p_align = 0x10`; any
+/// `static` with `align(64)` forces `lld` to shift `.data`/`.bss` file offsets by `±0x20`
+/// bytes relative to `p_offset + vaddr`, corrupting `.data` and overwriting `.bss` (`HEAP`).
+/// Hardware Scratchpad SRAM at `0x0001_0000` is already 64 KB aligned regardless.
+#[repr(C, align(16))]
 pub struct ScratchpadHotState {
     pub magic: u32,
     pub frame_counter: u32,

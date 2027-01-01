@@ -225,6 +225,7 @@ where
                     eboot_path.display()
                 ))
             })?;
+            crate::pbp::validate_eboot_prx_layout(&eboot_bytes, true)?;
             let pbp = PbpSections::unpack(&eboot_bytes)?;
             Ok((pbp.data_psp, true))
         }
