@@ -29,6 +29,18 @@ pub enum Command {
     Inspect(InspectArgs),
     /// List connected PSP USB Memory Sticks detected on this system
     Drives,
+    /// Export the procedural Borrius app icon PNG (used by desktop packaging)
+    ExportIcon(ExportIconArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ExportIconArgs {
+    /// Destination PNG file path
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Square icon size in pixels (e.g. 256 or 512)
+    #[arg(long, default_value_t = 512)]
+    pub size: u32,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -144,6 +156,8 @@ pub fn build_request_from_args(args: &BuildArgs) -> Result<BuildRequest> {
         RuntimeSource::PlaceholderStubForTesting
     } else if let Some(prebuilt) = &args.prebuilt_runtime {
         RuntimeSource::PrebuiltPbpOrPrx(prebuilt.clone())
+    } else if let Some(embedded) = crate::EMBEDDED_RUNTIME_PBP {
+        RuntimeSource::EmbeddedPbp(embedded)
     } else {
         RuntimeSource::CompileWithCargoPsp {
             runtime_crate_dir: args.runtime_dir.clone(),
@@ -255,6 +269,17 @@ pub fn run_cli_command(cmd: Command) -> Result<()> {
                     println!("{} -> {}", d.label, d.game_dir.display());
                 }
             }
+            Ok(())
+        }
+        Command::ExportIcon(args) => {
+            let png = psp_pack::artwork::generate_app_icon_png(args.size.clamp(32, 1024))?;
+            if let Some(parent) = args.out.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&args.out, png)?;
+            println!("Wrote {} ({}x{})", args.out.display(), args.size, args.size);
             Ok(())
         }
     }

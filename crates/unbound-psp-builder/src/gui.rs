@@ -18,6 +18,7 @@ use unbound_patcher::ups::inspect_ups;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GuiRuntimeMode {
+    EmbeddedRuntime,
     CompileCargoPsp,
     PrebuiltBinary,
 }
@@ -124,7 +125,9 @@ impl Default for UnboundBuilderApp {
             custom_icon0: None,
             custom_pic1: None,
             custom_snd0: None,
-            runtime_mode: if cargo_psp_detected {
+            runtime_mode: if crate::EMBEDDED_RUNTIME_PBP.is_some() {
+                GuiRuntimeMode::EmbeddedRuntime
+            } else if cargo_psp_detected {
                 GuiRuntimeMode::CompileCargoPsp
             } else {
                 GuiRuntimeMode::PrebuiltBinary
@@ -303,6 +306,16 @@ impl UnboundBuilderApp {
         };
 
         let runtime_source = match self.runtime_mode {
+            GuiRuntimeMode::EmbeddedRuntime => {
+                if let Some(bytes) = crate::EMBEDDED_RUNTIME_PBP {
+                    RuntimeSource::EmbeddedPbp(bytes)
+                } else {
+                    self.status_line =
+                        "No built-in PSP runtime embedded in this dev build; select a prebuilt EBOOT.PBP or compile with cargo-psp."
+                            .to_string();
+                    return;
+                }
+            }
             GuiRuntimeMode::CompileCargoPsp => RuntimeSource::CompileWithCargoPsp {
                 runtime_crate_dir: self.runtime_crate_dir.clone(),
             },
@@ -730,6 +743,16 @@ impl eframe::App for UnboundBuilderApp {
                         });
 
                         cols[0].add_space(6.0);
+                        if let Some(embedded) = crate::EMBEDDED_RUNTIME_PBP {
+                            cols[0].radio_value(
+                                &mut self.runtime_mode,
+                                GuiRuntimeMode::EmbeddedRuntime,
+                                format!(
+                                    "Built-in native Rust PSP runtime ({} KB — ready to go!)",
+                                    embedded.len() / 1024
+                                ),
+                            );
+                        }
                         cols[0].radio_value(
                             &mut self.runtime_mode,
                             GuiRuntimeMode::CompileCargoPsp,
@@ -939,11 +962,19 @@ impl eframe::App for UnboundBuilderApp {
 }
 
 pub fn launch_gui() -> anyhow::Result<()> {
+    let icon_img = psp_pack::artwork::generate_app_icon_rgba(64);
+    let icon = egui::IconData {
+        rgba: icon_img.into_raw(),
+        width: 64,
+        height: 64,
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([860.0, 740.0])
+            .with_inner_size([860.0, 760.0])
             .with_min_inner_size([720.0, 620.0])
-            .with_title("Pokemon Unbound PSP Builder"),
+            .with_title("Pokemon Unbound PSP Builder")
+            .with_icon(std::sync::Arc::new(icon)),
         ..Default::default()
     };
 

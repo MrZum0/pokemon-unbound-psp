@@ -53,6 +53,7 @@ pub enum PatchSource {
 
 #[derive(Debug, Clone)]
 pub enum RuntimeSource {
+    EmbeddedPbp(&'static [u8]),
     PrebuiltPbpOrPrx(PathBuf),
     CompileWithCargoPsp { runtime_crate_dir: PathBuf },
     PlaceholderStubForTesting,
@@ -106,7 +107,7 @@ fn check_candidate_psp_root(root: PathBuf) -> Option<PspDrive> {
 
 /// Scans standard OS mount points on macOS, Linux, and Windows for a connected PSP Memory Stick.
 pub fn detect_psp_drives() -> Vec<PspDrive> {
-    let mut found = Vec::new();
+    let mut found: Vec<PspDrive> = Vec::new();
 
     #[cfg(target_os = "macos")]
     {
@@ -164,6 +165,20 @@ where
     F: FnMut(f32, &str),
 {
     match source {
+        RuntimeSource::EmbeddedPbp(bytes) => {
+            on_progress(0.65, "Using built-in native Rust PSP runtime...");
+            if bytes.len() >= 4 && bytes[0..4] == crate::pbp::PBP_MAGIC {
+                let pbp = PbpSections::unpack(bytes)?;
+                if pbp.data_psp.is_empty() {
+                    return Err(DeployError::RuntimeBuild(
+                        "embedded EBOOT.PBP contains an empty DATA.PSP section".to_string(),
+                    ));
+                }
+                Ok((pbp.data_psp, true))
+            } else {
+                Ok((bytes.to_vec(), true))
+            }
+        }
         RuntimeSource::PrebuiltPbpOrPrx(path) => {
             on_progress(0.65, "Loading prebuilt Rust PSP runtime binary...");
             let bytes = std::fs::read(path)?;
@@ -542,6 +557,14 @@ mod tests {
         assert_eq!(sfo.get("MEMSIZE"), Some(&crate::sfo::SfoValue::U32(1)));
         assert!(!sections.icon0_png.is_empty());
         assert!(!sections.pic1_png.is_empty());
+
+        // Verify RuntimeSource::EmbeddedPbp extracts DATA.PSP cleanly
+        let embedded_bytes: &'static [u8] = Box::leak(eboot_bytes.into_boxed_slice());
+        let (extracted_data, is_real) =
+            load_or_compile_data_psp(&RuntimeSource::EmbeddedPbp(embedded_bytes), &mut |_, _| {})
+                .expect("extract embedded pbp");
+        assert!(is_real);
+        assert_eq!(extracted_data, sections.data_psp);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

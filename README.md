@@ -56,7 +56,15 @@ Following the PSP Survival Guide's **"three active pipelines"** rule (*Allegrex 
 
 ## Quick Start
 
-### 1. Run the Desktop GUI (macOS, Windows, Linux)
+### 0. Download Ready-to-Run Apps (macOS, Windows, Linux)
+
+Download the prebuilt desktop application for your OS from the **[GitHub Releases](https://github.com/MrZum0/pokemon-unbound-psp/releases/latest)** page—every release app already embeds the compiled native Sony PSP runtime (`EBOOT.PBP`), so no Rust toolchain or WSL is required:
+
+- **macOS (Apple Silicon & Intel Universal):** `Pokemon-Unbound-PSP-Builder-macOS-Universal.dmg` (or `.zip`)
+- **Windows (64-bit):** `Pokemon-Unbound-PSP-Builder-Windows-x86_64.exe` (or `.zip`)
+- **Linux (64-bit):** `Pokemon-Unbound-PSP-Builder-Linux-x86_64.AppImage` (or `.tar.gz`)
+
+### 1. Run the Desktop GUI from Source (macOS, Windows, Linux)
 
 ```bash
 cargo run --release -p unbound-psp-builder

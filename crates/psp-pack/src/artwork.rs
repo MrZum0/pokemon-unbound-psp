@@ -226,6 +226,49 @@ pub fn generate_default_pic1_png() -> Result<Vec<u8>, ArtError> {
     encode_png(&img)
 }
 
+/// Generates a square RGBA app icon (256x256) for macOS .icns, Linux AppImage, and GUI window chrome.
+pub fn generate_app_icon_rgba(size: u32) -> RgbaImage {
+    let mut img = RgbaImage::new(size, size);
+    let max_coord = (size - 1).max(1) as f32;
+    for y in 0..size {
+        let ty = y as f32 / max_coord;
+        for x in 0..size {
+            let tx = x as f32 / max_coord;
+            let r = lerp_u8(16, 56, ty * 0.75 + tx * 0.25);
+            let g = lerp_u8(12, 22, ty);
+            let b = lerp_u8(42, 112, ty * 0.55 + (1.0 - tx) * 0.45);
+            img.put_pixel(x, y, Rgba([r, g, b, 255]));
+        }
+    }
+    let s = size as f32;
+    draw_eclipse_ring(&mut img, s * 0.5, s * 0.46, s * 0.30, (s * 0.038).max(2.0));
+    let text_scale = (size / 64).max(1) as i32;
+    let label_w = 7 * 6 * text_scale;
+    let tx = ((size as i32) - label_w) / 2;
+    let ty = (size as i32 * 76) / 100;
+    draw_text(
+        &mut img,
+        "UNBOUND",
+        tx + 1,
+        ty + 1,
+        text_scale,
+        Rgba([10, 6, 20, 230]),
+    );
+    draw_text(
+        &mut img,
+        "UNBOUND",
+        tx,
+        ty,
+        text_scale,
+        Rgba([255, 228, 148, 255]),
+    );
+    img
+}
+
+pub fn generate_app_icon_png(size: u32) -> Result<Vec<u8>, ArtError> {
+    encode_png(&generate_app_icon_rgba(size))
+}
+
 pub fn prepare_custom_png(input_png: &[u8], width: u32, height: u32) -> Result<Vec<u8>, ArtError> {
     let img = image::load_from_memory(input_png)?;
     let resized = img

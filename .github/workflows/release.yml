@@ -9,85 +9,254 @@ permissions:
   contents: write
 
 jobs:
-  build-builders:
-    name: Package Builder (${{ matrix.target_name }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        include:
-          - os: macos-latest
-            target_name: macos-arm64
-            bin_name: unbound-psp-builder
-            out_name: unbound-psp-builder-macos-arm64
-          - os: ubuntu-latest
-            target_name: linux-x86_64
-            bin_name: unbound-psp-builder
-            out_name: unbound-psp-builder-linux-x86_64
-          - os: windows-latest
-            target_name: windows-x86_64
-            bin_name: unbound-psp-builder.exe
-            out_name: unbound-psp-builder-windows-x86_64.exe
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Linux GUI dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Build release builder
-        run: cargo build --release -p unbound-psp-builder
-
-      - name: Stage archive
-        shell: bash
-        run: |
-          mkdir -p dist
-          cp "target/release/${{ matrix.bin_name }}" "dist/${{ matrix.out_name }}"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: builder-${{ matrix.target_name }}
-          path: dist/*
-
   build-psp-runtime:
-    name: Build Prebuilt PSP Runtime EBOOT.PBP
+    name: Build Native PSP Runtime (mipsel-sony-psp)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install nightly-2026-04-13 --component rust-src
-      - run: |
+
+      - name: Install pinned nightly-2026-04-13 with rust-src
+        run: rustup toolchain install nightly-2026-04-13 --component rust-src
+
+      - name: Install prebuilt cargo-psp tools (AndrewAltimit/rust-psp v1.1.2)
+        run: |
           mkdir -p "$HOME/.local/bin"
           curl -fsSL "https://github.com/AndrewAltimit/rust-psp/releases/download/v1.1.2/rust-psp-tools-linux-x86_64.tar.gz" \
             | tar -xz -C "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - working-directory: psp-runtime
+
+      - name: Compile native PSP runtime EBOOT.PBP
+        working-directory: psp-runtime
         run: cargo psp --release
-      - run: cp psp-runtime/target/mipsel-sony-psp/release/EBOOT.PBP unbound-psp-runtime-EBOOT.PBP
+
+      - name: Stage standalone PSP runtime artifact
+        run: cp psp-runtime/target/mipsel-sony-psp/release/EBOOT.PBP unbound-psp-runtime-EBOOT.PBP
+
       - uses: actions/upload-artifact@v4
         with:
           name: psp-runtime-eboot
           path: unbound-psp-runtime-EBOOT.PBP
 
+  package-macos:
+    name: Package macOS Universal App (.dmg & .zip)
+    needs: [build-psp-runtime]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: psp-runtime-eboot
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build Apple Silicon & Intel binaries with embedded PSP runtime
+        env:
+          UNBOUND_EMBED_RUNTIME_EBOOT: ${{ github.workspace }}/unbound-psp-runtime-EBOOT.PBP
+        run: |
+          cargo build --release --target aarch64-apple-darwin -p unbound-psp-builder
+          cargo build --release --target x86_64-apple-darwin -p unbound-psp-builder
+
+      - name: Create Universal .app bundle, .dmg, and .zip
+        run: |
+          mkdir -p dist dmg-stage icon.iconset
+          APP="dmg-stage/Pokemon Unbound PSP Builder.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+          lipo -create \
+            target/aarch64-apple-darwin/release/unbound-psp-builder \
+            target/x86_64-apple-darwin/release/unbound-psp-builder \
+            -output "$APP/Contents/MacOS/unbound-psp-builder"
+          chmod +x "$APP/Contents/MacOS/unbound-psp-builder"
+
+          ./target/aarch64-apple-darwin/release/unbound-psp-builder export-icon --out icon1024.png --size 1024
+          for sz in 16 32 128 256 512; do
+            sips -z $sz $sz icon1024.png --out "icon.iconset/icon_${sz}x${sz}.png" >/dev/null
+            sz2=$((sz * 2))
+            sips -z $sz2 $sz2 icon1024.png --out "icon.iconset/icon_${sz}x${sz}@2x.png" >/dev/null
+          done
+          iconutil -c icns icon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
+
+          cat > "$APP/Contents/Info.plist" << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Pokemon Unbound PSP Builder</string>
+            <key>CFBundleDisplayName</key>
+            <string>Pokemon Unbound PSP Builder</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.github.mrzum0.pokemon-unbound-psp-builder</string>
+            <key>CFBundleVersion</key>
+            <string>0.1.0</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.1.0</string>
+            <key>CFBundleExecutable</key>
+            <string>unbound-psp-builder</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "$APP"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" dist/Pokemon-Unbound-PSP-Builder-macOS-Universal.zip
+
+          ln -s /Applications dmg-stage/Applications
+          hdiutil create \
+            -volname "Pokemon Unbound PSP Builder" \
+            -srcfolder dmg-stage \
+            -ov -format UDZO \
+            dist/Pokemon-Unbound-PSP-Builder-macOS-Universal.dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-macos
+          path: dist/*
+
+  package-windows:
+    name: Package Windows App (.exe & .zip)
+    needs: [build-psp-runtime]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: psp-runtime-eboot
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Windows GUI executable with embedded PSP runtime
+        shell: pwsh
+        env:
+          UNBOUND_EMBED_RUNTIME_EBOOT: ${{ github.workspace }}\unbound-psp-runtime-EBOOT.PBP
+        run: cargo build --release -p unbound-psp-builder
+
+      - name: Stage standalone .exe and .zip bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, win-stage | Out-Null
+          Copy-Item target\release\unbound-psp-builder.exe dist\Pokemon-Unbound-PSP-Builder-Windows-x86_64.exe
+          Copy-Item target\release\unbound-psp-builder.exe win-stage\Pokemon-Unbound-PSP-Builder.exe
+          Copy-Item README.md win-stage\README.md
+          Copy-Item LICENSE win-stage\LICENSE.txt
+          Compress-Archive -Path win-stage\* -DestinationPath dist\Pokemon-Unbound-PSP-Builder-Windows-x86_64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-windows
+          path: dist/*
+
+  package-linux:
+    name: Package Linux App (.AppImage & .tar.gz)
+    needs: [build-psp-runtime]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GUI system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev fuse3
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: psp-runtime-eboot
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Linux GUI executable with embedded PSP runtime
+        env:
+          UNBOUND_EMBED_RUNTIME_EBOOT: ${{ github.workspace }}/unbound-psp-runtime-EBOOT.PBP
+        run: cargo build --release -p unbound-psp-builder
+
+      - name: Create Linux .AppImage and portable .tar.gz
+        run: |
+          mkdir -p dist AppDir/usr/bin linux-stage
+          cp target/release/unbound-psp-builder AppDir/usr/bin/unbound-psp-builder
+          chmod +x AppDir/usr/bin/unbound-psp-builder
+
+          ./target/release/unbound-psp-builder export-icon --out AppDir/pokemon-unbound-psp-builder.png --size 256
+          cp AppDir/pokemon-unbound-psp-builder.png AppDir/.DirIcon
+
+          cat > AppDir/pokemon-unbound-psp-builder.desktop << 'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Pokemon Unbound PSP Builder
+          Comment=Build a native Sony PSP port of Pokemon Unbound
+          Exec=unbound-psp-builder
+          Icon=pokemon-unbound-psp-builder
+          Categories=Game;Utility;
+          Terminal=false
+          EOF
+
+          cat > AppDir/AppRun << 'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/unbound-psp-builder" "$@"
+          EOF
+          chmod +x AppDir/AppRun
+
+          curl -fsSL -o appimagetool.AppImage \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x appimagetool.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 ./appimagetool.AppImage AppDir \
+            dist/Pokemon-Unbound-PSP-Builder-Linux-x86_64.AppImage
+
+          cp target/release/unbound-psp-builder linux-stage/Pokemon-Unbound-PSP-Builder
+          cp AppDir/pokemon-unbound-psp-builder.desktop linux-stage/
+          cp AppDir/pokemon-unbound-psp-builder.png linux-stage/
+          cp README.md LICENSE linux-stage/
+          tar -czf dist/Pokemon-Unbound-PSP-Builder-Linux-x86_64.tar.gz -C linux-stage .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-linux
+          path: dist/*
+
   publish-release:
-    needs: [build-builders, build-psp-runtime]
+    name: Publish GitHub Release Assets
+    needs: [build-psp-runtime, package-macos, package-windows, package-linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - name: Create GitHub Release
+
+      - name: List staged release assets
+        run: ls -lh artifacts/
+
+      - name: Upload all OS applications & PSP runtime to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: "Pokemon Unbound PSP ${{ github.ref_name }}"
           files: artifacts/*
           body: |
-            ## Pokemon Unbound PSP Builder & Native Rust PSP Runtime
+            ## Pokémon Unbound PSP ${{ github.ref_name }}
 
-            > **AI Disclaimer:** AI was used in the creation of this project. No copyrighted ROMs, patches, or BIOS files are included.
+            > **AI-Assisted Creation Disclaimer:** AI was used in the creation of this project (architecture, cross-platform Rust GUI/CLI builder, `no_std` GBA hardware core, MIPS Allegrex dynarec, PSP button prompt patcher, and native Sony PSP kernel runtime). AI-written low-level hardware code can contain bugs—please review and test carefully on custom-firmware PSP hardware.
+            >
+            > **No Game Files Included:** Bring your own legally dumped **Pokémon FireRed (USA) v1.0 (Squirrels / #1636)** `.gba` ROM and **Pokémon Unbound** `.ups` patch (or `.zip`). Zero Nintendo ROMs, BIOS files, patches, or copyrighted assets are included.
 
-            ### Included Assets
-            - `unbound-psp-builder-*`: Native desktop GUI & CLI for macOS, Linux, and Windows
-            - `unbound-psp-runtime-EBOOT.PBP`: Prebuilt kernel-mode PSP runtime (select in the GUI for instant packaging without installing Rust/cargo-psp)
+            ### Downloadable Applications (Built-in Native PSP Runtime — Zero Setup Required)
+            Every desktop download below **embeds the precompiled native `mipsel-sony-psp` runtime directly inside the app**—just download, open, drop in your FireRed ROM + Unbound patch, and click **Build Native PSP Port**:
+
+            - **macOS (Apple Silicon & Intel Universal):** `Pokemon-Unbound-PSP-Builder-macOS-Universal.dmg` (or `.zip`) — open the `.dmg` and drag **Pokemon Unbound PSP Builder.app** to Applications *(if Gatekeeper warns on an unsigned open-source app, right-click → Open or run `xattr -cr "/Applications/Pokemon Unbound PSP Builder.app"`)*
+            - **Windows (64-bit):** `Pokemon-Unbound-PSP-Builder-Windows-x86_64.exe` (or `.zip`) — double-click to launch directly (no WSL or toolchain required)
+            - **Linux (64-bit):** `Pokemon-Unbound-PSP-Builder-Linux-x86_64.AppImage` (`chmod +x` and run) or `Pokemon-Unbound-PSP-Builder-Linux-x86_64.tar.gz`
+            - **Standalone PSP Runtime (for CLI/advanced users):** `unbound-psp-runtime-EBOOT.PBP`
+
+            ### Highlights
+            - **Native PSP Button Prompts (`✕` / `○`):** Automatically replaces FireRed/Unbound's `gKeypadIconTiles` `A`/`B` button icons and safe same-length Gen 3 text prompts with PSP `✕`/`○` prompts, plus live `✕`/`○` icon swapping when toggling Swap `✕`/`○` in the in-game PSP settings overlay.
+            - **Full PSP Hardware Utilization (`AndrewAltimit/rust-psp v1.1.2`):** Overlapped 3-stage pipeline across Allegrex (+ VFPU `lv.q`/`sv.q` memcpy, 16 KB Scratchpad SRAM, MIPS JIT dynarec), Media Engine (+ mcidclan MIST DMACPLUS injection, VME 4-PE audio mixer, PPSSPP fallback), and Graphics Engine (+ 4 MB EDRAM unlock on PSP-2000+, double-buffered display lists, swizzled `PSM_5551` textures, non-indexed `GU_SPRITES`), plus 64 MB RAM full-ROM preload (`MEMSIZE=1`) / PSP-1000 16 KB LRU cache, hardware PSP RTC, and 3 atomic `.sav` slots.
