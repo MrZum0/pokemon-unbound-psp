@@ -269,6 +269,31 @@ pub fn generate_app_icon_png(size: u32) -> Result<Vec<u8>, ArtError> {
     encode_png(&generate_app_icon_rgba(size))
 }
 
+/// Generates a multi-resolution Apple `.icns` icon container (128/256/512/1024 px PNG chunks)
+/// without depending on macOS `sips` or `iconutil`.
+pub fn generate_app_icon_icns() -> Result<Vec<u8>, ArtError> {
+    let entries: [(&[u8; 4], u32); 4] = [
+        (b"ic07", 128),
+        (b"ic08", 256),
+        (b"ic09", 512),
+        (b"ic10", 1024),
+    ];
+    let mut body = Vec::new();
+    for (tag, size) in entries {
+        let png = generate_app_icon_png(size)?;
+        let chunk_len = (png.len() + 8) as u32;
+        body.extend_from_slice(tag);
+        body.extend_from_slice(&chunk_len.to_be_bytes());
+        body.extend_from_slice(&png);
+    }
+    let total_len = (body.len() + 8) as u32;
+    let mut out = Vec::with_capacity(total_len as usize);
+    out.extend_from_slice(b"icns");
+    out.extend_from_slice(&total_len.to_be_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
 pub fn prepare_custom_png(input_png: &[u8], width: u32, height: u32) -> Result<Vec<u8>, ArtError> {
     let img = image::load_from_memory(input_png)?;
     let resized = img
@@ -301,5 +326,40 @@ mod tests {
         let img = image::load_from_memory(&resized).expect("decode resized");
         assert_eq!(img.width(), PIC1_WIDTH);
         assert_eq!(img.height(), PIC1_HEIGHT);
+    }
+
+    #[test]
+    fn generates_valid_apple_icns_container_with_png_chunks() {
+        let icns = generate_app_icon_icns().expect("icns");
+        assert_eq!(&icns[0..4], b"icns");
+        let total_len = u32::from_be_bytes(icns[4..8].try_into().unwrap()) as usize;
+        assert_eq!(total_len, icns.len());
+
+        let mut offset = 8usize;
+        let mut found = Vec::new();
+        while offset < icns.len() {
+            let tag = [
+                icns[offset],
+                icns[offset + 1],
+                icns[offset + 2],
+                icns[offset + 3],
+            ];
+            let chunk_len =
+                u32::from_be_bytes(icns[offset + 4..offset + 8].try_into().unwrap()) as usize;
+            assert!(chunk_len >= 8 && offset + chunk_len <= icns.len());
+            let payload = &icns[offset + 8..offset + chunk_len];
+            let img = image::load_from_memory(payload).expect("decode chunk png");
+            found.push((tag, img.width(), img.height()));
+            offset += chunk_len;
+        }
+        assert_eq!(
+            found,
+            vec![
+                (*b"ic07", 128, 128),
+                (*b"ic08", 256, 256),
+                (*b"ic09", 512, 512),
+                (*b"ic10", 1024, 1024),
+            ]
+        );
     }
 }

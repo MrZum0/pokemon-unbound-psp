@@ -35,12 +35,15 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct ExportIconArgs {
-    /// Destination PNG file path
+    /// Destination icon file path (.png or .icns with --icns)
     #[arg(long)]
     pub out: PathBuf,
-    /// Square icon size in pixels (e.g. 256 or 512)
+    /// Square PNG icon size in pixels (e.g. 256 or 512; ignored when --icns is set)
     #[arg(long, default_value_t = 512)]
     pub size: u32,
+    /// Write a multi-resolution macOS .icns container instead of a single PNG
+    #[arg(long, default_value_t = false)]
+    pub icns: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -272,14 +275,20 @@ pub fn run_cli_command(cmd: Command) -> Result<()> {
             Ok(())
         }
         Command::ExportIcon(args) => {
-            let png = psp_pack::artwork::generate_app_icon_png(args.size.clamp(32, 1024))?;
             if let Some(parent) = args.out.parent()
                 && !parent.as_os_str().is_empty()
             {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&args.out, png)?;
-            println!("Wrote {} ({}x{})", args.out.display(), args.size, args.size);
+            if args.icns {
+                let icns = psp_pack::artwork::generate_app_icon_icns()?;
+                std::fs::write(&args.out, icns)?;
+                println!("Wrote {} (Apple ICNS)", args.out.display());
+            } else {
+                let png = psp_pack::artwork::generate_app_icon_png(args.size.clamp(32, 1024))?;
+                std::fs::write(&args.out, png)?;
+                println!("Wrote {} ({}x{})", args.out.display(), args.size, args.size);
+            }
             Ok(())
         }
     }
@@ -329,5 +338,22 @@ mod tests {
             panic!("expected build");
         };
         assert!(build_request_from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cli_parses_export_icon_icns_flag() {
+        let cli = Cli::try_parse_from([
+            "unbound-psp-builder",
+            "export-icon",
+            "--out",
+            "AppIcon.icns",
+            "--icns",
+        ])
+        .expect("parse export-icon --icns");
+        let Command::ExportIcon(args) = cli.command.unwrap() else {
+            panic!("expected export-icon");
+        };
+        assert!(args.icns);
+        assert_eq!(args.out, PathBuf::from("AppIcon.icns"));
     }
 }
