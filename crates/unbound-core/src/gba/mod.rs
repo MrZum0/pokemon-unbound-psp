@@ -43,7 +43,6 @@ pub struct GbaSystem {
     pub dynarec: MipsDynarec,
     pub frame_count: u64,
     pub dynarec_enabled: bool,
-    last_iwram_gen: u32,
 }
 
 impl GbaSystem {
@@ -60,7 +59,6 @@ impl GbaSystem {
             dynarec,
             frame_count: 0,
             dynarec_enabled: true,
-            last_iwram_gen: 0,
         }
     }
 
@@ -109,23 +107,45 @@ impl GbaSystem {
         &mut self.bus.apu
     }
 
+    /// Advances timers and APU in fine <=128-cycle slices while halted so DirectSound
+    /// Timer 0 overflows stay accurately interleaved with 44.1 kHz sample output.
+    #[inline]
+    fn advance_halted_cycles(&mut self, mut rem: u32) -> u32 {
+        let mut advanced = 0u32;
+        while rem > 0 {
+            let chunk = rem.min(128);
+            self.bus.step_timers(chunk);
+            self.bus.apu.step_cycles(chunk);
+            rem -= chunk;
+            advanced += chunk;
+            if self.bus.pending_irq() {
+                break;
+            }
+        }
+        advanced
+    }
+
     fn run_cycles(&mut self, target_cycles: u32, flush_icache: Option<fn(*const u32, usize)>) {
         let mut ran = 0u32;
-        while ran < target_cycles {
-            if self.bus.iwram_generation != self.last_iwram_gen {
-                self.last_iwram_gen = self.bus.iwram_generation;
-                if (self.cpu.ctx.r[15] >> 24) == 0x03 {
-                    self.dynarec.invalidate_all();
-                }
-            }
+        let mut pending_sync = 0u32;
 
+        while ran < target_cycles {
             if self.bus.halted {
+                if pending_sync > 0 {
+                    self.bus.step_timers(pending_sync);
+                    self.bus.apu.step_cycles(pending_sync);
+                    pending_sync = 0;
+                }
                 if self.bus.pending_irq() {
                     self.cpu.trigger_irq(&mut self.bus);
                 } else {
                     let rem = target_cycles - ran;
-                    self.bus.step_timers(rem);
-                    self.bus.apu.step_cycles(rem);
+                    let adv = self.advance_halted_cycles(rem);
+                    ran = ran.saturating_add(adv);
+                    if self.bus.pending_irq() {
+                        self.cpu.trigger_irq(&mut self.bus);
+                        continue;
+                    }
                     break;
                 }
             }
@@ -138,15 +158,24 @@ impl GbaSystem {
                     self.bus.intr_wait_mask = 0;
                     self.bus.halted = false;
                 } else {
+                    if pending_sync > 0 {
+                        self.bus.step_timers(pending_sync);
+                        self.bus.apu.step_cycles(pending_sync);
+                        pending_sync = 0;
+                    }
                     self.bus.halted = true;
                     let rem = target_cycles - ran;
-                    self.bus.step_timers(rem);
-                    self.bus.apu.step_cycles(rem);
+                    let adv = self.advance_halted_cycles(rem);
+                    ran = ran.saturating_add(adv);
+                    if self.bus.pending_irq() {
+                        self.cpu.trigger_irq(&mut self.bus);
+                        continue;
+                    }
                     break;
                 }
             }
 
-            // Native MIPS Allegrex JIT fast path for hot ROM Thumb ALU basic blocks on PSP hardware
+            // O(1) direct-mapped native MIPS Allegrex JIT fast path for ROM Thumb ALU blocks
             #[cfg(target_os = "psp")]
             if self.dynarec_enabled
                 && self.cpu.is_thumb()
@@ -156,10 +185,10 @@ impl GbaSystem {
                 let pc = self.cpu.ctx.r[15] & !1;
                 let block_opt = if let Some(b) = self.dynarec.lookup(pc) {
                     Some(b)
-                } else if self.dynarec.is_hinted(pc) || (pc & 0xF) == 0 {
-                    let mut preview = [0u16; 16];
+                } else if !self.dynarec.is_rejected(pc) {
+                    let mut preview = [0u16; 12];
                     for (i, slot) in preview.iter_mut().enumerate() {
-                        *slot = self.bus.read16(pc.wrapping_add((i as u32) * 2));
+                        *slot = self.bus.fetch16(pc.wrapping_add((i as u32) * 2));
                     }
                     let compiled = self.dynarec.compile_thumb_block(pc, &preview);
                     if let (Some(blk), Some(sync_fn)) = (compiled, flush_icache) {
@@ -174,8 +203,12 @@ impl GbaSystem {
                     let step_c =
                         unsafe { self.dynarec.execute_native_psp(&blk, &mut self.cpu.ctx) };
                     ran = ran.saturating_add(step_c);
-                    self.bus.step_timers(step_c);
-                    self.bus.apu.step_cycles(step_c);
+                    pending_sync = pending_sync.saturating_add(step_c);
+                    if pending_sync >= 64 {
+                        self.bus.step_timers(pending_sync);
+                        self.bus.apu.step_cycles(pending_sync);
+                        pending_sync = 0;
+                    }
                     continue;
                 }
             }
@@ -183,8 +216,17 @@ impl GbaSystem {
             let _ = flush_icache;
             let step_c = self.cpu.step(&mut self.bus);
             ran = ran.saturating_add(step_c);
-            self.bus.step_timers(step_c);
-            self.bus.apu.step_cycles(step_c);
+            pending_sync = pending_sync.saturating_add(step_c);
+            if pending_sync >= 64 {
+                self.bus.step_timers(pending_sync);
+                self.bus.apu.step_cycles(pending_sync);
+                pending_sync = 0;
+            }
+        }
+
+        if pending_sync > 0 {
+            self.bus.step_timers(pending_sync);
+            self.bus.apu.step_cycles(pending_sync);
         }
     }
 

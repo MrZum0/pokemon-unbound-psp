@@ -1,8 +1,11 @@
-//! GBA APU (DirectSound FIFO A/B + PSG 1-4) with VME-batchable 512-sample mixer.
+//! GBA APU (DirectSound FIFO A/B + PSG 1-2) with exact 44.1 kHz Bresenham resampling
+//! and zero-division 1024-sample frame batches (fits a full 738-sample GBA frame without truncation).
 
-pub const AUDIO_BATCH_SAMPLES: usize = 512;
+pub const AUDIO_BATCH_SAMPLES: usize = 1024;
 pub const PSP_AUDIO_SAMPLE_RATE: u32 = 44_100;
-const GBA_CYCLES_PER_PSP_SAMPLE: u32 = 380; // 16,777,216 Hz / 44,100 Hz ≈ 380.436
+// Exact ratio: 44,100 / 16,777,216 == 11,025 / 4,194,304 (zero pitch drift, zero division!)
+const RESAMPLE_NUM: u32 = 11_025;
+const RESAMPLE_DEN: u32 = 4_194_304;
 
 #[repr(C, align(64))]
 #[derive(Clone)]
@@ -40,6 +43,7 @@ pub struct GbaApu {
     pub soundcnt_l: u16,
     pub soundcnt_h: u16,
     pub soundcnt_x: u16,
+    cached_soundcnt_h: u16,
     fifo_a: [i8; 32],
     fifo_a_read: usize,
     fifo_a_write: usize,
@@ -53,6 +57,7 @@ pub struct GbaApu {
     pub batch: VmeAudioBatch,
     cycle_accum: u32,
     psg_phase: [u32; 2],
+    psg_high: [bool; 2],
     pub psg_freq: [u16; 2],
     pub psg_vol: [u8; 2],
 }
@@ -69,6 +74,7 @@ impl GbaApu {
             soundcnt_l: 0,
             soundcnt_h: 0,
             soundcnt_x: 0,
+            cached_soundcnt_h: u16::MAX,
             fifo_a: [0; 32],
             fifo_a_read: 0,
             fifo_a_write: 0,
@@ -82,11 +88,17 @@ impl GbaApu {
             batch: VmeAudioBatch::default(),
             cycle_accum: 0,
             psg_phase: [0; 2],
+            psg_high: [false; 2],
             psg_freq: [0; 2],
             psg_vol: [0; 2],
         }
     }
 
+    pub fn latched_a_sample(&self) -> i8 {
+        self.latched_a
+    }
+
+    #[inline(always)]
     pub fn push_fifo_a(&mut self, word: u32) {
         for b in word.to_le_bytes() {
             if self.fifo_a_len < 32 {
@@ -97,6 +109,7 @@ impl GbaApu {
         }
     }
 
+    #[inline(always)]
     pub fn push_fifo_b(&mut self, word: u32) {
         for b in word.to_le_bytes() {
             if self.fifo_b_len < 32 {
@@ -123,6 +136,7 @@ impl GbaApu {
 
     /// Clocks DirectSound FIFO A/B on Timer 0 or Timer 1 overflow.
     /// Returns `(request_dma1_for_a, request_dma2_for_b)`.
+    #[inline(always)]
     pub fn on_timer_overflow(&mut self, timer_idx: usize) -> (bool, bool) {
         if (self.soundcnt_x & 0x0080) == 0 {
             return (false, false);
@@ -155,7 +169,12 @@ impl GbaApu {
         (req_a, req_b)
     }
 
-    fn update_batch_gains(&mut self) {
+    #[inline(always)]
+    fn sync_batch_gains(&mut self) {
+        if self.cached_soundcnt_h == self.soundcnt_h {
+            return;
+        }
+        self.cached_soundcnt_h = self.soundcnt_h;
         let vol_a: i16 = if (self.soundcnt_h & (1 << 2)) != 0 {
             256
         } else {
@@ -193,42 +212,67 @@ impl GbaApu {
         };
     }
 
+    #[inline(always)]
     pub fn step_cycles(&mut self, cycles: u32) {
-        self.cycle_accum = self.cycle_accum.saturating_add(cycles);
-        while self.cycle_accum >= GBA_CYCLES_PER_PSP_SAMPLE {
-            self.cycle_accum -= GBA_CYCLES_PER_PSP_SAMPLE;
+        // Use u64 only if cycles > 380_000 (tests); in normal 64..128-cycle steps, u32 never overflows
+        let mut accum = (self.cycle_accum as u64) + (cycles as u64) * (RESAMPLE_NUM as u64);
+        if accum < RESAMPLE_DEN as u64 {
+            self.cycle_accum = accum as u32;
+            return;
+        }
+
+        let master_on = (self.soundcnt_x & 0x0080) != 0;
+        if master_on {
+            self.sync_batch_gains();
+        }
+        let fa_sample = if master_on {
+            (self.latched_a as i16) << 7
+        } else {
+            0
+        };
+        let fb_sample = if master_on {
+            (self.latched_b as i16) << 7
+        } else {
+            0
+        };
+        let psg_active = master_on && (self.psg_vol[0] > 0 || self.psg_vol[1] > 0);
+
+        while accum >= RESAMPLE_DEN as u64 {
+            accum -= RESAMPLE_DEN as u64;
             let idx = self.batch.count as usize;
             if idx >= AUDIO_BATCH_SAMPLES {
-                break;
+                continue;
             }
-            if (self.soundcnt_x & 0x0080) == 0 {
-                self.batch.fifo_a[idx] = 0;
-                self.batch.fifo_b[idx] = 0;
-                self.batch.psg_l[idx] = 0;
-                self.batch.psg_r[idx] = 0;
-            } else {
-                self.update_batch_gains();
-                // Scale 8-bit signed DirectSound samples to Q15 range
-                self.batch.fifo_a[idx] = (self.latched_a as i16) << 7;
-                self.batch.fifo_b[idx] = (self.latched_b as i16) << 7;
+            self.batch.fifo_a[idx] = fa_sample;
+            self.batch.fifo_b[idx] = fb_sample;
 
-                // Lightweight PSG square channels 1 & 2 synthesis
+            if psg_active {
                 let mut psg = 0i32;
                 for ch in 0..2 {
-                    if self.psg_vol[ch] > 0 && self.psg_freq[ch] < 2048 {
-                        let period = (2048u32 - self.psg_freq[ch] as u32).max(1);
-                        self.psg_phase[ch] = self.psg_phase[ch].wrapping_add(380);
-                        let high = ((self.psg_phase[ch] / (period * 16)) & 1) != 0;
-                        let amp = (self.psg_vol[ch] as i32) * 180;
-                        psg += if high { amp } else { -amp };
+                    let vol = self.psg_vol[ch];
+                    let freq = self.psg_freq[ch];
+                    if vol > 0 && freq < 2048 {
+                        let half_period = ((2048u32 - freq as u32) << 4).max(16);
+                        let mut ph = self.psg_phase[ch] + 380;
+                        while ph >= half_period {
+                            ph -= half_period;
+                            self.psg_high[ch] = !self.psg_high[ch];
+                        }
+                        self.psg_phase[ch] = ph;
+                        let amp = (vol as i32) * 180;
+                        psg += if self.psg_high[ch] { amp } else { -amp };
                     }
                 }
                 let psg_s = psg.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
                 self.batch.psg_l[idx] = psg_s;
                 self.batch.psg_r[idx] = psg_s;
+            } else {
+                self.batch.psg_l[idx] = 0;
+                self.batch.psg_r[idx] = 0;
             }
             self.batch.count += 1;
         }
+        self.cycle_accum = accum as u32;
     }
 
     pub fn clear_batch(&mut self) {
@@ -281,5 +325,21 @@ mod tests {
         let frames = mix_vme_batch_scalar(&apu.batch, &mut stereo);
         assert_eq!(frames, apu.batch.count as usize);
         assert!(stereo[0] > 0 && stereo[1] > 0);
+    }
+
+    #[test]
+    fn full_gba_frame_produces_exact_738_samples_at_44100hz_without_truncation() {
+        let mut apu = GbaApu::new();
+        apu.soundcnt_x = 0x0080;
+        apu.soundcnt_h = 0x0B0C;
+        apu.push_fifo_a(0x20_20_20_20);
+        let _ = apu.on_timer_overflow(0);
+        // One exact GBA frame = 280,896 cycles = 16.7427 ms -> ~738 samples at 44,100 Hz
+        apu.step_cycles(280_896);
+        assert!(
+            (737..=739).contains(&apu.batch.count),
+            "expected ~738 samples per GBA frame without truncation, got {}",
+            apu.batch.count
+        );
     }
 }

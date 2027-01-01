@@ -260,8 +260,14 @@ jobs:
             - **Linux (64-bit):** `Pokemon-Unbound-PSP-Builder-Linux-x86_64.AppImage` (`chmod +x` and run) or `Pokemon-Unbound-PSP-Builder-Linux-x86_64.tar.gz`
             - **Standalone PSP Runtime (for CLI/advanced users):** `unbound-psp-runtime-EBOOT.PBP`
 
-            ### Highlights & Fixes in ${{ github.ref_name }}
-            - **Fixed `out of memory` on Launch (PSP & PPSSPP):** Switched the shipping `EBOOT.PBP` from kernel-partition heap allocation (~512 KB limit) to standard user-mode `SceKernelPrimaryUserPartition` (up to 52 MB with `MEMSIZE=1` on PSP-2000/3000/Go/Street & PPSSPP), with fallible `try_reserve_exact` full-ROM loading and a single-slab adaptive LRU ROM cache for 32 MB PSP-1000 systems.
-            - **Fixed PSP GE 2D Vertex Stride & Stack Safety:** Corrected `SpriteVert2D` to the exact 10-byte hardware stride expected by `GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_TRANSFORM_2D`, removed ~200 KB of stack allocations from `GbaBus`/`PpuFrameSnapshot`, and removed unsafe weak `KUBridge` calls.
-            - **GBA BIOS HLE & MIPS Dynarec Parity:** Fixed `SWI 0x04/0x05` (`IntrWait`/`VBlankIntrWait`) across non-VBlank IRQs, converted `LZ77`/`RL` decompression to zero-allocation streaming, added `SWI 0x1F` (`MidiKey2Freq`) for Pokémon's M4A music driver, and added exact `N/Z/C/V` flag updates + bounded cache flushing to the MIPS Allegrex JIT.
-            - **Native PSP Button Prompts (`✕` / `○`):** Automatically replaces FireRed/Unbound's `gKeypadIconTiles` `A`/`B` button icons and safe same-length Gen 3 text prompts with PSP `✕`/`○` prompts, plus live `✕`/`○` icon swapping when toggling Swap `✕`/`○` in the in-game PSP settings overlay (`SELECT + △`).
+            ### Highlights & Performance Fixes in ${{ github.ref_name }}
+            - **Massive Emulation & Rendering Speedup:**
+              - Replaced `MipsDynarec`'s `O(N)` linear block scan + per-miss heap allocation with an `O(1)` direct-mapped lookup table, negative cache, and zero-allocation stack emitter.
+              - Rewrote the GBA PPU to use tile-batched 8-pixel scanline runs, bitmask tilemap wrapping (eliminating ~360,000 hardware integer divisions/frame), pre-converted ABGR1555 palettes, pre-filtered OAM sprites, and a priority-ordered Mode 0 fast path.
+              - Eliminated the redundant 96 KB VRAM copy and added single-pass active-160-row PSP swizzling (`256×160` = 80 KB instead of `512×256` = 256 KB in standard modes).
+              - Replaced per-instruction timer divisions with bitshifts + 64-cycle batched stepping, and added fast aligned instruction fetches (`fetch16`/`fetch32`).
+            - **Glitch-Free 44.1 kHz Audio Engine:**
+              - Dedicated background PSP audio thread + lock-free SPSC stereo ring buffer (with smooth anti-pop underrun decay) so audio output never stalls emulation.
+              - Increased per-frame audio batch from `512` → `1024` samples with exact 44,100 Hz Bresenham resampling (fixing the 226 dropped samples/frame truncation) and multi-overflow DirectSound FIFO stepping.
+            - **Cleaner Default Display:** Changed default display mode to aspect-accurate `Aspect408x272` (removing offscreen tilemap edge bars on intro/title screens; `SmartWide` remains available in Settings via `SELECT + △`).
+            - **Includes all `v0.1.1` fixes:** User-mode `SceKernelPrimaryUserPartition` (up to 52 MB `MEMSIZE=1` RAM, fixing `out of memory`), exact 10-byte GE vertex stride, zero-alloc streaming LZ77/RL, `VBlankIntrWait`, `MidiKey2Freq`, and PSP `✕`/`○` button prompts.

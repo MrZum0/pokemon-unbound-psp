@@ -100,7 +100,7 @@ pub struct BuildArgs {
     #[arg(long, default_value_t = false)]
     pub allow_non_squirrels: bool,
     /// Display mode preset
-    #[arg(long, value_enum, default_value_t = CliDisplayMode::SmartWide)]
+    #[arg(long, value_enum, default_value_t = CliDisplayMode::Aspect)]
     pub display: CliDisplayMode,
     /// Default PSP CPU clock frequency
     #[arg(long, value_enum, default_value_t = CliClock::Mhz333)]

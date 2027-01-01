@@ -1,12 +1,6 @@
-//! Double-Buffered GE Display List Renderer with Swizzled PSM_5551 Textures
-//! and 64-byte Vertical Cache-Strip Non-Indexed `GU_SPRITES` Blitting.
-//!
-//! Techniques applied from Hrydgard & TheMrIron2's PSP Survival Guide:
-//! - Double-buffered command lists (Allegrex builds list N+1 while GE draws list N)
-//! - Always swizzled 16-bit textures (`PSM_5551` matching GBA native BGR555)
-//! - Non-indexed `GU_SPRITES` vertical 64-byte slices for peak GE texture-cache hit rate
-//! - Exact 10-byte `GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_TRANSFORM_2D` vertex layout
-//! - Zero `f64` math (strictly `f32` and integer screen coordinates)
+//! Double-Buffered GE Display List Renderer with Swizzled PSM_5551 Textures,
+//! Active-160-Row Partial Upload (80 KB standard / 160 KB SmartWide),
+//! and Exact 10-Byte Non-Indexed 64-Byte Vertical `GU_SPRITES` Blitting.
 
 use crate::hw_edram::EdramLayout;
 use crate::hw_vfpu::memcpy_vfpu;
@@ -19,7 +13,7 @@ use psp::sys::{
 };
 use psp::{Align16, BUF_WIDTH, SCREEN_HEIGHT, SCREEN_WIDTH};
 use unbound_core::config::DisplayMode;
-use unbound_core::gba::ppu::{GBA_HEIGHT, GBA_WIDTH, WIDE_TEX_WIDTH, WIDE_WIDTH};
+use unbound_core::gba::ppu::{GBA_HEIGHT, GBA_WIDTH, WIDE_WIDTH};
 
 // Double-buffered 16 KB GE command lists (16-byte aligned; 2D sprite blits use <512 bytes/frame)
 static mut LIST_A: Align16<[u32; 4096]> = Align16([0; 4096]);
@@ -91,16 +85,22 @@ impl GeRenderer {
         }
     }
 
-    /// Re-enables GE display output after leaving the debug-text settings overlay.
     pub fn restore_display(&mut self) {
         unsafe {
             sys::sceGuDisplay(true);
         }
     }
 
-    /// Uploads swizzled 16-bit texture to the back VRAM slot (using VFPU quad-word copy)
-    /// and submits a double-buffered GE command list using 64-byte vertical texture strips.
-    pub fn present_frame(&mut self, swizzled_tex: &[u16], mode: DisplayMode, bilinear: bool) {
+    /// Uploads ONLY the active 160 rows of swizzled 16-bit texture (80 KB for 256-wide or
+    /// 160 KB for 512-wide) via VFPU quad-word copy and submits a double-buffered GE list.
+    pub fn present_frame(
+        &mut self,
+        swizzled_tex: &[u16],
+        tex_stride: usize,
+        mode: DisplayMode,
+        bilinear: bool,
+        wait_vblank: bool,
+    ) {
         let tex_off = if self.active_tex == 0 {
             self.layout.tex_buf0_off
         } else {
@@ -109,7 +109,7 @@ impl GeRenderer {
         let tex_vram_ptr = unsafe { self.vram_base.add(tex_off as usize) };
         let tex_byte_len = swizzled_tex.len() * 2;
 
-        // Copy swizzled texture directly into EDRAM using VFPU lv.q/sv.q and flush only that range
+        // Copy active swizzled rows into EDRAM using VFPU lv.q/sv.q and flush only that range
         unsafe {
             memcpy_vfpu(
                 tex_vram_ptr,
@@ -144,16 +144,16 @@ impl GeRenderer {
             sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
 
             sys::sceGuStart(GuContextType::Direct, list_ptr);
-            sys::sceGuClearColor(0xFF0A_0814);
+            sys::sceGuClearColor(0xFF00_0000);
             sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT);
 
-            // Bind swizzled PSM_5551 texture (swizzle = 1)
+            // Bind swizzled PSM_5551 texture (swizzle = 1; width = 256 standard or 512 SmartWide)
             sys::sceGuTexMode(TexturePixelFormat::Psm5551, 0, 0, 1);
             sys::sceGuTexImage(
                 MipmapLevel::None,
-                WIDE_TEX_WIDTH as i32,
+                tex_stride as i32,
                 256,
-                WIDE_TEX_WIDTH as i32,
+                tex_stride as i32,
                 tex_vram_ptr as *const c_void,
             );
             sys::sceGuTexFunc(TextureEffect::Replace, TextureColorComponent::Rgb);
@@ -197,7 +197,9 @@ impl GeRenderer {
             );
 
             sys::sceGuFinish();
-            sys::sceDisplayWaitVblankStart();
+            if wait_vblank {
+                sys::sceDisplayWaitVblankStart();
+            }
             sys::sceGuSwapBuffers();
         }
 

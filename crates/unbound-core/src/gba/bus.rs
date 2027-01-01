@@ -174,7 +174,8 @@ impl RomBacking {
         match self {
             Self::InMemory(v) => {
                 if off + 1 < v.len() {
-                    u16::from_le_bytes([v[off], v[off + 1]])
+                    // SAFETY: `off + 1 < v.len()` verified; little-endian unaligned read compiles to single `lhu`
+                    unsafe { core::ptr::read_unaligned(v.as_ptr().add(off) as *const u16) }.to_le()
                 } else {
                     ((off >> 1) & 0xFFFF) as u16
                 }
@@ -188,7 +189,8 @@ impl RomBacking {
         match self {
             Self::InMemory(v) => {
                 if off + 3 < v.len() {
-                    u32::from_le_bytes([v[off], v[off + 1], v[off + 2], v[off + 3]])
+                    // SAFETY: `off + 3 < v.len()` verified; little-endian unaligned read compiles to single `lw`
+                    unsafe { core::ptr::read_unaligned(v.as_ptr().add(off) as *const u32) }.to_le()
                 } else {
                     let lo = ((off >> 1) & 0xFFFF) as u32;
                     let hi = (((off + 2) >> 1) & 0xFFFF) as u32;
@@ -249,6 +251,7 @@ pub struct GbaBus {
     bg3y_latch: i32,
     dma: [DmaChannel; 4],
     timers: [TimerChannel; 4],
+    active_timers: u8,
 }
 
 impl GbaBus {
@@ -283,6 +286,7 @@ impl GbaBus {
             bg3y_latch: 0,
             dma: [DmaChannel::default(); 4],
             timers: [TimerChannel::default(); 4],
+            active_timers: 0,
         }
     }
 
@@ -304,6 +308,7 @@ impl GbaBus {
         self.intr_wait_mask = 0;
         self.dma = [DmaChannel::default(); 4];
         self.timers = [TimerChannel::default(); 4];
+        self.active_timers = 0;
     }
 
     #[inline]
@@ -327,6 +332,47 @@ impl GbaBus {
         }
     }
 
+    /// Fast instruction fetch bypassing RTC GPIO checks for ROM & IWRAM execution.
+    #[inline(always)]
+    pub fn fetch16(&mut self, addr: u32) -> u16 {
+        let a = addr & !1;
+        match a >> 24 {
+            0x08..=0x0D => self.rom.read16((a as usize) & 0x01FF_FFFF),
+            0x03 => {
+                let i = (a as usize) & 0x7FFF;
+                unsafe { core::ptr::read_unaligned(self.iwram.as_ptr().add(i) as *const u16) }
+                    .to_le()
+            }
+            0x02 => {
+                let i = (a as usize) & 0x3_FFFF;
+                unsafe { core::ptr::read_unaligned(self.ewram.as_ptr().add(i) as *const u16) }
+                    .to_le()
+            }
+            _ => self.read16(a),
+        }
+    }
+
+    #[inline(always)]
+    pub fn fetch32(&mut self, addr: u32) -> u32 {
+        let a = addr & !3;
+        match a >> 24 {
+            0x08..=0x0D => self.rom.read32((a as usize) & 0x01FF_FFFF),
+            0x03 => {
+                let i = (a as usize) & 0x7FFF;
+                unsafe { core::ptr::read_unaligned(self.iwram.as_ptr().add(i) as *const u32) }
+                    .to_le()
+            }
+            0x02 => {
+                let i = (a as usize) & 0x3_FFFF;
+                unsafe { core::ptr::read_unaligned(self.ewram.as_ptr().add(i) as *const u32) }
+                    .to_le()
+            }
+            0x00 => self.read_bios32(a),
+            _ => self.read32(a),
+        }
+    }
+
+    #[inline(always)]
     pub fn read8(&mut self, addr: u32) -> u8 {
         match addr >> 24 {
             0x00 => {
@@ -348,7 +394,7 @@ impl GbaBus {
             0x07 => self.oam[(addr as usize) & 0x3FF],
             0x08..=0x0D => {
                 let off = (addr as usize) & 0x01FF_FFFF;
-                if matches!(off, 0xC4..=0xC9) && self.rtc.is_readable() {
+                if (0xC4..0xCA).contains(&off) && self.rtc.is_readable() {
                     let v = self.rtc.read_register(addr & !1);
                     return if (addr & 1) == 0 {
                         v as u8
@@ -363,6 +409,7 @@ impl GbaBus {
         }
     }
 
+    #[inline(always)]
     pub fn read16(&mut self, addr: u32) -> u16 {
         let a = addr & !1;
         match a >> 24 {
@@ -372,28 +419,32 @@ impl GbaBus {
             }
             0x02 => {
                 let i = (a as usize) & 0x3_FFFF;
-                u16::from_le_bytes([self.ewram[i], self.ewram[i + 1]])
+                unsafe { core::ptr::read_unaligned(self.ewram.as_ptr().add(i) as *const u16) }
+                    .to_le()
             }
             0x03 => {
                 let i = (a as usize) & 0x7FFF;
-                u16::from_le_bytes([self.iwram[i], self.iwram[i + 1]])
+                unsafe { core::ptr::read_unaligned(self.iwram.as_ptr().add(i) as *const u16) }
+                    .to_le()
             }
             0x04 => self.read_io16(a),
             0x05 => {
                 let i = (a as usize) & 0x3FF;
-                u16::from_le_bytes([self.pram[i], self.pram[i + 1]])
+                unsafe { core::ptr::read_unaligned(self.pram.as_ptr().add(i) as *const u16) }
+                    .to_le()
             }
             0x06 => {
                 let i = Self::vram_index(a);
-                u16::from_le_bytes([self.vram[i], self.vram[i + 1]])
+                unsafe { core::ptr::read_unaligned(self.vram.as_ptr().add(i) as *const u16) }
+                    .to_le()
             }
             0x07 => {
                 let i = (a as usize) & 0x3FF;
-                u16::from_le_bytes([self.oam[i], self.oam[i + 1]])
+                unsafe { core::ptr::read_unaligned(self.oam.as_ptr().add(i) as *const u16) }.to_le()
             }
             0x08..=0x0D => {
                 let off = (a as usize) & 0x01FF_FFFF;
-                if matches!(off, 0xC4 | 0xC6 | 0xC8) && self.rtc.is_readable() {
+                if off < 0xCA && matches!(off, 0xC4 | 0xC6 | 0xC8) && self.rtc.is_readable() {
                     return self.rtc.read_register(a);
                 }
                 self.rom.read16(off)
@@ -406,27 +457,20 @@ impl GbaBus {
         }
     }
 
+    #[inline(always)]
     pub fn read32(&mut self, addr: u32) -> u32 {
         let a = addr & !3;
         match a >> 24 {
             0x00 => self.read_bios32(a),
             0x02 => {
                 let i = (a as usize) & 0x3_FFFF;
-                u32::from_le_bytes([
-                    self.ewram[i],
-                    self.ewram[i + 1],
-                    self.ewram[i + 2],
-                    self.ewram[i + 3],
-                ])
+                unsafe { core::ptr::read_unaligned(self.ewram.as_ptr().add(i) as *const u32) }
+                    .to_le()
             }
             0x03 => {
                 let i = (a as usize) & 0x7FFF;
-                u32::from_le_bytes([
-                    self.iwram[i],
-                    self.iwram[i + 1],
-                    self.iwram[i + 2],
-                    self.iwram[i + 3],
-                ])
+                unsafe { core::ptr::read_unaligned(self.iwram.as_ptr().add(i) as *const u32) }
+                    .to_le()
             }
             0x04 => {
                 let lo = self.read_io16(a) as u32;
@@ -435,30 +479,17 @@ impl GbaBus {
             }
             0x05 => {
                 let i = (a as usize) & 0x3FF;
-                u32::from_le_bytes([
-                    self.pram[i],
-                    self.pram[i + 1],
-                    self.pram[i + 2],
-                    self.pram[i + 3],
-                ])
+                unsafe { core::ptr::read_unaligned(self.pram.as_ptr().add(i) as *const u32) }
+                    .to_le()
             }
             0x06 => {
                 let i = Self::vram_index(a);
-                u32::from_le_bytes([
-                    self.vram[i],
-                    self.vram[i + 1],
-                    self.vram[i + 2],
-                    self.vram[i + 3],
-                ])
+                unsafe { core::ptr::read_unaligned(self.vram.as_ptr().add(i) as *const u32) }
+                    .to_le()
             }
             0x07 => {
                 let i = (a as usize) & 0x3FF;
-                u32::from_le_bytes([
-                    self.oam[i],
-                    self.oam[i + 1],
-                    self.oam[i + 2],
-                    self.oam[i + 3],
-                ])
+                unsafe { core::ptr::read_unaligned(self.oam.as_ptr().add(i) as *const u32) }.to_le()
             }
             0x08..=0x0D => self.rom.read32((a as usize) & 0x01FF_FFFF),
             0x0E | 0x0F => {
@@ -877,30 +908,43 @@ impl GbaBus {
         let was_en = (self.timers[ch].ctrl & 0x0080) != 0;
         let now_en = (val & 0x0080) != 0;
         self.timers[ch].ctrl = val;
+        if now_en {
+            self.active_timers |= 1 << ch;
+        } else {
+            self.active_timers &= !(1 << ch);
+        }
         if !was_en && now_en {
             self.timers[ch].counter = self.timers[ch].reload;
             self.timers[ch].sub_cycles = 0;
         }
     }
 
+    #[inline(always)]
     pub fn step_timers(&mut self, cycles: u32) {
-        const PRESCALERS: [u32; 4] = [1, 64, 256, 1024];
+        if self.active_timers == 0 {
+            return;
+        }
+        const PRESCALER_SHIFTS: [u32; 4] = [0, 6, 8, 10];
         let mut prev_overflows = 0u32;
 
         for ch in 0..4 {
-            let ctrl = self.timers[ch].ctrl;
-            if (ctrl & 0x0080) == 0 {
+            if (self.active_timers & (1 << ch)) == 0 {
                 prev_overflows = 0;
                 continue;
             }
+            let ctrl = self.timers[ch].ctrl;
             let cascade = ch > 0 && (ctrl & 0x0004) != 0;
             let ticks = if cascade {
                 prev_overflows
             } else {
-                let div = PRESCALERS[(ctrl & 3) as usize];
-                let total = self.timers[ch].sub_cycles + cycles;
-                self.timers[ch].sub_cycles = total % div;
-                total / div
+                let shift = PRESCALER_SHIFTS[(ctrl & 3) as usize];
+                if shift == 0 {
+                    cycles
+                } else {
+                    let total = self.timers[ch].sub_cycles + cycles;
+                    self.timers[ch].sub_cycles = total & ((1 << shift) - 1);
+                    total >> shift
+                }
             };
 
             let mut overflows = 0u32;
@@ -909,8 +953,14 @@ impl GbaBus {
                 if sum >= 0x1_0000 {
                     let reload = self.timers[ch].reload as u32;
                     let span = (0x1_0000 - reload).max(1);
-                    overflows = 1 + (sum - 0x1_0000) / span;
-                    self.timers[ch].counter = (reload + ((sum - 0x1_0000) % span)) as u16;
+                    let excess = sum - 0x1_0000;
+                    if excess < span {
+                        overflows = 1;
+                        self.timers[ch].counter = (reload + excess) as u16;
+                    } else {
+                        overflows = 1 + excess / span;
+                        self.timers[ch].counter = (reload + (excess % span)) as u16;
+                    }
                 } else {
                     self.timers[ch].counter = sum as u16;
                 }
@@ -921,20 +971,22 @@ impl GbaBus {
                     self.raise_irq(IRQ_TIMER0 << ch);
                 }
                 if ch <= 1 {
-                    let (req_a, req_b) = self.apu.on_timer_overflow(ch);
-                    if req_a
-                        && (self.dma[1].cnt_h & 0x8000) != 0
-                        && ((self.dma[1].cnt_h >> 12) & 3) == 3
-                        && self.dma[1].dad == 0x0400_00A0
-                    {
-                        self.execute_dma(1, true);
-                    }
-                    if req_b
-                        && (self.dma[2].cnt_h & 0x8000) != 0
-                        && ((self.dma[2].cnt_h >> 12) & 3) == 3
-                        && self.dma[2].dad == 0x0400_00A4
-                    {
-                        self.execute_dma(2, true);
+                    for _ in 0..overflows {
+                        let (req_a, req_b) = self.apu.on_timer_overflow(ch);
+                        if req_a
+                            && (self.dma[1].cnt_h & 0x8000) != 0
+                            && ((self.dma[1].cnt_h >> 12) & 3) == 3
+                            && self.dma[1].dad == 0x0400_00A0
+                        {
+                            self.execute_dma(1, true);
+                        }
+                        if req_b
+                            && (self.dma[2].cnt_h & 0x8000) != 0
+                            && ((self.dma[2].cnt_h >> 12) & 3) == 3
+                            && self.dma[2].dad == 0x0400_00A4
+                        {
+                            self.execute_dma(2, true);
+                        }
                     }
                 }
             }
@@ -1036,5 +1088,21 @@ mod tests {
         let cache = RomPageCache::try_new(Box::new(MemReader(backing)), 4)
             .expect("flat slab cache allocation");
         assert_eq!(cache.slab_bytes(), 4 * ROM_PAGE_SIZE);
+    }
+
+    #[test]
+    fn multi_overflow_timer_step_pops_every_direct_sound_fifo_sample() {
+        let rom = vec![0u8; 0x100];
+        let mut bus = GbaBus::new(RomBacking::InMemory(rom));
+        bus.write16(0x0400_0084, 0x0080); // master sound enable
+        bus.write16(0x0400_0082, 0x0B0C); // FIFO A -> Timer 0
+        bus.write32(0x0400_00A0, 0x40_30_20_10); // push 4 samples: 0x10, 0x20, 0x30, 0x40
+        // Timer 0 reload = 0xFF00 (period = 256 cycles, prescaler 1)
+        bus.write16(0x0400_0100, 0xFF00);
+        bus.write16(0x0400_0102, 0x0080);
+
+        // Step 768 cycles = 3 exact overflows -> must pop 0x10, 0x20, then 0x30!
+        bus.step_timers(768);
+        assert_eq!(bus.apu.latched_a_sample(), 0x30);
     }
 }

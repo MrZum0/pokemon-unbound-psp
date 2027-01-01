@@ -3,9 +3,43 @@
 
 use crate::gba::arm7tdmi::{CpuContext, FLAG_N, FLAG_Z};
 use crate::pak::BlockHint;
+use alloc::vec;
 use alloc::vec::Vec;
 
 pub const MAX_BLOCK_MIPS_INSNS: usize = 128;
+const LOOKUP_TABLE_LEN: usize = 1024;
+const LOOKUP_TABLE_MASK: usize = LOOKUP_TABLE_LEN - 1;
+
+struct EmittedBuf {
+    words: [u32; MAX_BLOCK_MIPS_INSNS],
+    len: usize,
+}
+
+impl EmittedBuf {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            words: [0; MAX_BLOCK_MIPS_INSNS],
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, w: u32) {
+        self.words[self.len] = w;
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[u32] {
+        &self.words[..self.len]
+    }
+}
 
 // MIPS O32 register indices
 const ZERO: u32 = 0;
@@ -95,7 +129,8 @@ pub struct CompiledBlock {
 pub struct MipsDynarec {
     code_buf: Vec<u32>,
     capacity_words: usize,
-    blocks: Vec<CompiledBlock>,
+    lookup_table: Vec<Option<CompiledBlock>>,
+    rejected_tags: Vec<u32>,
     hint_addrs: Vec<u32>,
     pub compiled_count: u32,
     pub executed_blocks: u64,
@@ -107,11 +142,22 @@ impl MipsDynarec {
         Self {
             code_buf: Vec::with_capacity(capacity_words),
             capacity_words,
-            blocks: Vec::new(),
+            lookup_table: vec![None; LOOKUP_TABLE_LEN],
+            rejected_tags: vec![u32::MAX; LOOKUP_TABLE_LEN],
             hint_addrs: Vec::new(),
             compiled_count: 0,
             executed_blocks: 0,
         }
+    }
+
+    #[inline(always)]
+    fn hash_slot(gba_pc: u32) -> usize {
+        ((gba_pc >> 1) as usize) & LOOKUP_TABLE_MASK
+    }
+
+    #[inline(always)]
+    pub fn is_rejected(&self, gba_pc: u32) -> bool {
+        self.rejected_tags[Self::hash_slot(gba_pc)] == gba_pc
     }
 
     pub fn code_bytes_used(&self) -> usize {
@@ -134,7 +180,7 @@ impl MipsDynarec {
     }
 
     /// Emits MIPS code to load a 32-bit constant into `reg`.
-    fn emit_li32(out: &mut Vec<u32>, reg: u32, val: u32) {
+    fn emit_li32(out: &mut EmittedBuf, reg: u32, val: u32) {
         if val <= 0xFFFF {
             out.push(mips_ori(reg, ZERO, val as u16));
         } else {
@@ -147,7 +193,7 @@ impl MipsDynarec {
 
     /// Emits MIPS sequence updating CPSR N & Z flags in `ctx.cpsr` (offset 64) from `res_reg`,
     /// preserving C and V flags untouched.
-    fn emit_update_nz(out: &mut Vec<u32>, res_reg: u32) {
+    fn emit_update_nz(out: &mut EmittedBuf, res_reg: u32) {
         out.push(mips_lw(T4, 64, A0));
         out.push(mips_lui(T5, 0x3FFF));
         out.push(mips_ori(T5, T5, 0xFFFF));
@@ -162,7 +208,7 @@ impl MipsDynarec {
     }
 
     /// Updates CPSR N, Z, and C (from `carry_bit_reg` bit 0) while preserving V.
-    fn emit_update_nzc(out: &mut Vec<u32>, res_reg: u32, carry_bit_reg: u32) {
+    fn emit_update_nzc(out: &mut EmittedBuf, res_reg: u32, carry_bit_reg: u32) {
         out.push(mips_lw(T4, 64, A0));
         out.push(mips_lui(T5, 0x1FFF));
         out.push(mips_ori(T5, T5, 0xFFFF));
@@ -180,7 +226,7 @@ impl MipsDynarec {
     }
 
     /// Updates CPSR N, Z, C, and V for `res = lhs + rhs` (`lhs` in `T0`, `rhs` in `T1`, `res` in `T2`).
-    fn emit_update_nzcv_add(out: &mut Vec<u32>) {
+    fn emit_update_nzcv_add(out: &mut EmittedBuf) {
         out.push(mips_lw(T4, 64, A0));
         out.push(mips_lui(T5, 0x0FFF));
         out.push(mips_ori(T5, T5, 0xFFFF));
@@ -209,7 +255,7 @@ impl MipsDynarec {
     }
 
     /// Updates CPSR N, Z, C, and V for `res = lhs - rhs` (`lhs` in `T0`, `rhs` in `T1`, `res` in `T2`).
-    fn emit_update_nzcv_sub(out: &mut Vec<u32>) {
+    fn emit_update_nzcv_sub(out: &mut EmittedBuf) {
         out.push(mips_lw(T4, 64, A0));
         out.push(mips_lui(T5, 0x0FFF));
         out.push(mips_ori(T5, T5, 0xFFFF));
@@ -238,7 +284,7 @@ impl MipsDynarec {
     }
 
     /// Compiles a straight-line GBA Thumb ALU/shift/immediate basic block into 64-byte-aligned
-    /// native MIPS R4000/Allegrex machine instructions operating directly on `*mut CpuContext` (`$a0`).
+    /// native MIPS R4000/Allegrex machine instructions with zero heap allocations.
     pub fn compile_thumb_block(
         &mut self,
         gba_pc: u32,
@@ -248,7 +294,7 @@ impl MipsDynarec {
             return Some(existing);
         }
 
-        let mut emitted: Vec<u32> = Vec::with_capacity(64);
+        let mut emitted = EmittedBuf::new();
         let mut consumed = 0usize;
 
         for &op in thumb_words {
@@ -317,13 +363,22 @@ impl MipsDynarec {
                     }
                     true
                 }
-                // Format 3: MOV / ADD / SUB imm8
+                // Format 3: MOV / CMP / ADD / SUB imm8
                 0b00100 => {
                     let rd = (((op >> 8) & 7) as i16) * 4;
                     let imm = op & 0xFF;
                     emitted.push(mips_ori(T2, ZERO, imm));
                     emitted.push(mips_sw(T2, rd, A0));
                     Self::emit_update_nz(&mut emitted, T2);
+                    true
+                }
+                0b00101 => {
+                    let rd = (((op >> 8) & 7) as i16) * 4;
+                    let imm = op & 0xFF;
+                    emitted.push(mips_lw(T0, rd, A0));
+                    emitted.push(mips_ori(T1, ZERO, imm));
+                    emitted.push(mips_subu(T2, T0, T1));
+                    Self::emit_update_nzcv_sub(&mut emitted);
                     true
                 }
                 0b00110 => {
@@ -395,6 +450,7 @@ impl MipsDynarec {
         }
 
         if consumed < 2 {
+            self.rejected_tags[Self::hash_slot(gba_pc)] = gba_pc;
             return None;
         }
 
@@ -421,7 +477,7 @@ impl MipsDynarec {
             self.code_buf.push(mips_nop());
         }
         let start_offset = self.code_buf.len();
-        self.code_buf.extend_from_slice(&emitted);
+        self.code_buf.extend_from_slice(emitted.as_slice());
 
         let block = CompiledBlock {
             gba_pc,
@@ -431,7 +487,9 @@ impl MipsDynarec {
             gba_cycles: cycles,
             is_thumb: true,
         };
-        self.blocks.push(block);
+        let slot = Self::hash_slot(gba_pc);
+        self.lookup_table[slot] = Some(block);
+        self.rejected_tags[slot] = u32::MAX;
         self.compiled_count += 1;
         Some(block)
     }
@@ -444,12 +502,21 @@ impl MipsDynarec {
         unsafe { self.code_buf.as_ptr().add(block.code_offset) }
     }
 
+    /// O(1) direct-mapped lookup (3 MIPS instructions instead of scanning all blocks).
+    #[inline(always)]
     pub fn lookup(&self, gba_pc: u32) -> Option<CompiledBlock> {
-        self.blocks.iter().copied().find(|b| b.gba_pc == gba_pc)
+        let slot = Self::hash_slot(gba_pc);
+        let blk = self.lookup_table[slot]?;
+        if blk.gba_pc == gba_pc {
+            Some(blk)
+        } else {
+            None
+        }
     }
 
     pub fn invalidate_all(&mut self) {
-        self.blocks.clear();
+        self.lookup_table.fill(None);
+        self.rejected_tags.fill(u32::MAX);
         self.code_buf.clear();
     }
 
@@ -624,5 +691,18 @@ mod tests {
             "dynarec exceeded capacity: {}",
             small_jit.code_bytes_used()
         );
+    }
+
+    #[test]
+    fn dynarec_negative_cache_rejects_uncompilable_pc_without_recompiling() {
+        let mut jit = MipsDynarec::new(4096);
+        // SWI + SWI is not JIT-compilable
+        let uncompilable: [u16; 2] = [0xDF05, 0xDF05];
+        assert!(!jit.is_rejected(0x0800_0400));
+        assert!(
+            jit.compile_thumb_block(0x0800_0400, &uncompilable)
+                .is_none()
+        );
+        assert!(jit.is_rejected(0x0800_0400));
     }
 }

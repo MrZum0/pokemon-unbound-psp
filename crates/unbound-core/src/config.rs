@@ -102,7 +102,7 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
-            display_mode: DisplayMode::SmartWide282x160,
+            display_mode: DisplayMode::Aspect408x272,
             bilinear_filter: true,
             swap_ab: false,
             turbo_speed: TurboSpeed::X2,

@@ -352,9 +352,10 @@ impl Arm7Tdmi {
         if idx == 15 { pc_plus8 } else { self.ctx.r[idx] }
     }
 
+    #[inline(always)]
     fn step_arm(&mut self, bus: &mut GbaBus) -> u32 {
         let pc = self.ctx.r[15] & !3;
-        let op = bus.read32(pc);
+        let op = bus.fetch32(pc);
         self.ctx.r[15] = pc.wrapping_add(4);
         let pc8 = pc.wrapping_add(8);
 
@@ -839,9 +840,10 @@ impl Arm7Tdmi {
         2 + count
     }
 
+    #[inline(always)]
     fn step_thumb(&mut self, bus: &mut GbaBus) -> u32 {
         let pc = self.ctx.r[15] & !1;
-        let op = bus.read16(pc);
+        let op = bus.fetch16(pc);
         self.ctx.r[15] = pc.wrapping_add(2);
         let pc4 = pc.wrapping_add(4);
 
