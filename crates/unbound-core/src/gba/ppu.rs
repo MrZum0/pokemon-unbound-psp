@@ -190,11 +190,11 @@ fn push_layer(top: &mut PixelSlot, bot: &mut PixelSlot, cand: PixelSlot) {
 }
 
 /// Draws a single text BG scanline in 8-pixel tile batches using pure bitmask wrapping
-/// (zero hardware divisions!). Writes ABGR1555 (bit 15 set) only for non-transparent pixels.
+/// (zero hardware divisions!) and unrolled 32-bit word tile blitting for full 8-pixel tiles.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn draw_text_bg_line(
-    vram: &[u8; VRAM_SIZE],
+    vram: &[u8],
     pal: &[u16; 512],
     regs: &ScanlineRegs,
     bg: usize,
@@ -241,7 +241,7 @@ fn draw_text_bg_line(
 
         if is_8bpp {
             let row_addr = char_base + tile_id * 64 + py * 8;
-            if row_addr + 8 <= VRAM_SIZE {
+            if row_addr + 8 <= 0x10000 {
                 let tile_row = &vram[row_addr..row_addr + 8];
                 if !hflip {
                     for k in 0..run {
@@ -262,35 +262,97 @@ fn draw_text_bg_line(
         } else {
             let pal_base = (((entry >> 12) & 0x0F) as usize) * 16;
             let row_addr = char_base + tile_id * 32 + py * 4;
-            if row_addr + 4 <= VRAM_SIZE {
-                let b0 = vram[row_addr];
-                let b1 = vram[row_addr + 1];
-                let b2 = vram[row_addr + 2];
-                let b3 = vram[row_addr + 3];
-                // Fast skip completely transparent tile rows (very common in text boxes & sky!)
-                if (b0 | b1 | b2 | b3) != 0 {
-                    let pixels: [u8; 8] = [
-                        b0 & 0x0F,
-                        b0 >> 4,
-                        b1 & 0x0F,
-                        b1 >> 4,
-                        b2 & 0x0F,
-                        b2 >> 4,
-                        b3 & 0x0F,
-                        b3 >> 4,
-                    ];
-                    if !hflip {
+            if row_addr + 4 <= 0x10000 {
+                let word = u32::from_le_bytes([
+                    vram[row_addr],
+                    vram[row_addr + 1],
+                    vram[row_addr + 2],
+                    vram[row_addr + 3],
+                ]);
+                if word != 0 {
+                    let sub_pal = &pal[pal_base..pal_base + 16];
+                    if in_tile_x == 0 && run == 8 {
+                        // Unrolled 8-pixel tile blit (common case for 29/30 tiles per scanline!)
+                        let dst = &mut out[ox..ox + 8];
+                        if !hflip {
+                            let p0 = (word & 0xF) as usize;
+                            let p1 = ((word >> 4) & 0xF) as usize;
+                            let p2 = ((word >> 8) & 0xF) as usize;
+                            let p3 = ((word >> 12) & 0xF) as usize;
+                            let p4 = ((word >> 16) & 0xF) as usize;
+                            let p5 = ((word >> 20) & 0xF) as usize;
+                            let p6 = ((word >> 24) & 0xF) as usize;
+                            let p7 = (word >> 28) as usize;
+                            if p0 != 0 {
+                                dst[0] = sub_pal[p0];
+                            }
+                            if p1 != 0 {
+                                dst[1] = sub_pal[p1];
+                            }
+                            if p2 != 0 {
+                                dst[2] = sub_pal[p2];
+                            }
+                            if p3 != 0 {
+                                dst[3] = sub_pal[p3];
+                            }
+                            if p4 != 0 {
+                                dst[4] = sub_pal[p4];
+                            }
+                            if p5 != 0 {
+                                dst[5] = sub_pal[p5];
+                            }
+                            if p6 != 0 {
+                                dst[6] = sub_pal[p6];
+                            }
+                            if p7 != 0 {
+                                dst[7] = sub_pal[p7];
+                            }
+                        } else {
+                            let p0 = (word & 0xF) as usize;
+                            let p1 = ((word >> 4) & 0xF) as usize;
+                            let p2 = ((word >> 8) & 0xF) as usize;
+                            let p3 = ((word >> 12) & 0xF) as usize;
+                            let p4 = ((word >> 16) & 0xF) as usize;
+                            let p5 = ((word >> 20) & 0xF) as usize;
+                            let p6 = ((word >> 24) & 0xF) as usize;
+                            let p7 = (word >> 28) as usize;
+                            if p7 != 0 {
+                                dst[0] = sub_pal[p7];
+                            }
+                            if p6 != 0 {
+                                dst[1] = sub_pal[p6];
+                            }
+                            if p5 != 0 {
+                                dst[2] = sub_pal[p5];
+                            }
+                            if p4 != 0 {
+                                dst[3] = sub_pal[p4];
+                            }
+                            if p3 != 0 {
+                                dst[4] = sub_pal[p3];
+                            }
+                            if p2 != 0 {
+                                dst[5] = sub_pal[p2];
+                            }
+                            if p1 != 0 {
+                                dst[6] = sub_pal[p1];
+                            }
+                            if p0 != 0 {
+                                dst[7] = sub_pal[p0];
+                            }
+                        }
+                    } else if !hflip {
                         for k in 0..run {
-                            let idx = pixels[in_tile_x + k] as usize;
+                            let idx = ((word >> ((in_tile_x + k) * 4)) & 0xF) as usize;
                             if idx != 0 {
-                                out[ox + k] = pal[pal_base + idx];
+                                out[ox + k] = sub_pal[idx];
                             }
                         }
                     } else {
                         for k in 0..run {
-                            let idx = pixels[7 - (in_tile_x + k)] as usize;
+                            let idx = ((word >> ((7 - (in_tile_x + k)) * 4)) & 0xF) as usize;
                             if idx != 0 {
-                                out[ox + k] = pal[pal_base + idx];
+                                out[ox + k] = sub_pal[idx];
                             }
                         }
                     }
@@ -305,7 +367,7 @@ fn draw_text_bg_line(
 
 #[inline]
 fn draw_affine_bg_line(
-    vram: &[u8; VRAM_SIZE],
+    vram: &[u8],
     pal: &[u16; 512],
     regs: &ScanlineRegs,
     bg: usize,
@@ -363,29 +425,62 @@ const OBJ_SIZES: [[(i32, i32); 4]; 3] = [
     [(8, 16), (8, 32), (16, 32), (32, 64)],
 ];
 
+/// Compact working workspace (~9.5 KB) sized to live entirely inside Sony PSP's
+/// 1-cycle 16 KB Scratchpad SRAM (`0x0001_0000`) to eliminate Allegrex D-cache thrashing
+/// during per-scanline tile and sprite compositing.
+#[repr(C, align(16))]
+pub struct PpuScratch {
+    /// Placed at offset 0 so `row_scratch` is guaranteed 16-byte aligned for VFPU `lv.q`
+    /// whether `PpuScratch` lives in PSP Scratchpad SRAM (`0x0001_0040`) or heap fallback.
+    pub row_scratch: [u16; WIDE_TEX_WIDTH],
+    pal: [u16; 512],
+    parsed_oam: [ParsedSprite; 128],
+    bg_bufs: [[u16; WIDE_WIDTH]; 4],
+    obj_color: [u16; GBA_WIDTH],
+    obj_prio: [u8; GBA_WIDTH],
+    obj_semi: [u8; GBA_WIDTH],
+    obj_win: [u8; GBA_WIDTH],
+}
+
+const _PPU_SCRATCH_FITS_SRAM: () = assert!(core::mem::size_of::<PpuScratch>() + 64 <= 16 * 1024);
+const _ROW_SCRATCH_ALIGN16: () = assert!(core::mem::offset_of!(PpuScratch, row_scratch) == 0);
+
+impl PpuScratch {
+    pub fn boxed_new() -> Box<Self> {
+        let layout = alloc::alloc::Layout::new::<Self>();
+        let raw = unsafe { alloc::alloc::alloc_zeroed(layout) as *mut Self };
+        if raw.is_null() {
+            alloc::alloc::handle_alloc_error(layout);
+        }
+        unsafe { Box::from_raw(raw) }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ParsedSprite {
-    oy: i32,
-    oy_end: i32,
-    ox: i32,
-    w: i32,
-    h: i32,
-    bw: i32,
-    bh: i32,
-    tile_num: usize,
+    oy: i16,
+    oy_end: i16,
+    ox: i16,
+    w: i16,
+    h: i16,
+    bw: i16,
+    bh: i16,
+    tile_num: u16,
+    pal_base: u16,
+    pa: i16,
+    pb: i16,
+    pc: i16,
+    pd: i16,
     prio: u8,
-    pal_base: usize,
-    is_8bpp: bool,
-    affine: bool,
-    hflip: bool,
-    vflip: bool,
-    semi: bool,
-    is_win: bool,
-    pa: i32,
-    pb: i32,
-    pc: i32,
-    pd: i32,
+    flags: u8, // bit0=8bpp, bit1=affine, bit2=hflip, bit3=vflip, bit4=semi, bit5=is_win
 }
+
+const SP_8BPP: u8 = 1 << 0;
+const SP_AFFINE: u8 = 1 << 1;
+const SP_HFLIP: u8 = 1 << 2;
+const SP_VFLIP: u8 = 1 << 3;
+const SP_SEMI: u8 = 1 << 4;
+const SP_WIN: u8 = 1 << 5;
 
 impl Default for ParsedSprite {
     fn default() -> Self {
@@ -398,18 +493,13 @@ impl Default for ParsedSprite {
             bw: 0,
             bh: 0,
             tile_num: 0,
-            prio: 0,
             pal_base: 256,
-            is_8bpp: false,
-            affine: false,
-            hflip: false,
-            vflip: false,
-            semi: false,
-            is_win: false,
             pa: 0x100,
             pb: 0,
             pc: 0,
             pd: 0x100,
+            prio: 0,
+            flags: 0,
         }
     }
 }
@@ -459,36 +549,52 @@ fn parse_active_oam(oam: &[u8; OAM_SIZE], out: &mut [ParsedSprite; 128]) -> usiz
         let (pa, pb, pc, pd) = if affine {
             let p_base = (((attr1 >> 9) & 0x1F) as usize) * 32;
             (
-                read_u16_fast(oam, p_base + 6) as i16 as i32,
-                read_u16_fast(oam, p_base + 14) as i16 as i32,
-                read_u16_fast(oam, p_base + 22) as i16 as i32,
-                read_u16_fast(oam, p_base + 30) as i16 as i32,
+                read_u16_fast(oam, p_base + 6) as i16,
+                read_u16_fast(oam, p_base + 14) as i16,
+                read_u16_fast(oam, p_base + 22) as i16,
+                read_u16_fast(oam, p_base + 30) as i16,
             )
         } else {
             (0x100, 0, 0, 0x100)
         };
 
+        let mut flags = 0u8;
+        if (attr0 & 0x2000) != 0 {
+            flags |= SP_8BPP;
+        }
+        if affine {
+            flags |= SP_AFFINE;
+        } else {
+            if (attr1 & 0x1000) != 0 {
+                flags |= SP_HFLIP;
+            }
+            if (attr1 & 0x2000) != 0 {
+                flags |= SP_VFLIP;
+            }
+        }
+        if gfx_mode == 1 {
+            flags |= SP_SEMI;
+        }
+        if gfx_mode == 2 {
+            flags |= SP_WIN;
+        }
+
         out[count] = ParsedSprite {
-            oy,
-            oy_end,
-            ox,
-            w,
-            h,
-            bw,
-            bh,
-            tile_num: (attr2 & 0x03FF) as usize,
-            prio: ((attr2 >> 10) & 3) as u8,
-            pal_base: 256 + (((attr2 >> 12) & 0x0F) as usize) * 16,
-            is_8bpp: (attr0 & 0x2000) != 0,
-            affine,
-            hflip: !affine && (attr1 & 0x1000) != 0,
-            vflip: !affine && (attr1 & 0x2000) != 0,
-            semi: gfx_mode == 1,
-            is_win: gfx_mode == 2,
+            oy: oy as i16,
+            oy_end: oy_end as i16,
+            ox: ox as i16,
+            w: w as i16,
+            h: h as i16,
+            bw: bw as i16,
+            bh: bh as i16,
+            tile_num: attr2 & 0x03FF,
+            pal_base: 256 + ((attr2 >> 12) & 0x0F) * 16,
             pa,
             pb,
             pc,
             pd,
+            prio: ((attr2 >> 10) & 3) as u8,
+            flags,
         };
         count += 1;
     }
@@ -497,67 +603,74 @@ fn parse_active_oam(oam: &[u8; OAM_SIZE], out: &mut [ParsedSprite; 128]) -> usiz
 
 #[allow(clippy::too_many_arguments)]
 fn render_sprites_on_line(
-    vram: &[u8; VRAM_SIZE],
+    vram: &[u8],
     pal: &[u16; 512],
     sprites: &[ParsedSprite],
     regs: &ScanlineRegs,
     y: i32,
     obj_color: &mut [u16; GBA_WIDTH],
     obj_prio: &mut [u8; GBA_WIDTH],
-    obj_semi: &mut [bool; GBA_WIDTH],
-    obj_win: &mut [bool; GBA_WIDTH],
+    obj_semi: &mut [u8; GBA_WIDTH],
+    obj_win: &mut [u8; GBA_WIDTH],
 ) -> bool {
     let mapping_1d = (regs.dispcnt & 0x0040) != 0;
     let mode = regs.dispcnt & 7;
     let mut any_semi = false;
 
     for sp in sprites {
-        if y < sp.oy || y >= sp.oy_end {
+        let oy = sp.oy as i32;
+        if y < oy || y >= sp.oy_end as i32 {
             continue;
         }
-        if mode >= 3 && sp.tile_num < 512 {
+        let tile_num = sp.tile_num as usize;
+        if mode >= 3 && tile_num < 512 {
             continue;
         }
 
-        let start_x = sp.ox.max(0);
-        let end_x = (sp.ox + sp.bw).min(GBA_WIDTH as i32);
-        let local_y = y - sp.oy;
+        let ox = sp.ox as i32;
+        let w = sp.w as i32;
+        let h = sp.h as i32;
+        let bw = sp.bw as i32;
+        let bh = sp.bh as i32;
+        let is_8bpp = (sp.flags & SP_8BPP) != 0;
+        let affine = (sp.flags & SP_AFFINE) != 0;
+        let hflip = (sp.flags & SP_HFLIP) != 0;
+        let vflip = (sp.flags & SP_VFLIP) != 0;
+        let semi = (sp.flags & SP_SEMI) != 0;
+        let is_win = (sp.flags & SP_WIN) != 0;
+        let pal_base = sp.pal_base as usize;
 
-        if !sp.affine {
-            let v = if sp.vflip {
-                sp.h - 1 - local_y
-            } else {
-                local_y
-            } as usize;
+        let start_x = ox.max(0);
+        let end_x = (ox + bw).min(GBA_WIDTH as i32);
+        let local_y = y - oy;
+
+        if !affine {
+            let v = if vflip { h - 1 - local_y } else { local_y } as usize;
             let tile_y = v >> 3;
             let py = v & 7;
-            let row_tile_base = if sp.is_8bpp {
+            let row_tile_base = if is_8bpp {
                 if mapping_1d {
-                    sp.tile_num + tile_y * ((sp.w as usize) >> 2)
+                    tile_num + tile_y * ((w as usize) >> 2)
                 } else {
-                    (sp.tile_num & !1) + tile_y * 32
+                    (tile_num & !1) + tile_y * 32
                 }
             } else if mapping_1d {
-                sp.tile_num + tile_y * ((sp.w as usize) >> 3)
+                tile_num + tile_y * ((w as usize) >> 3)
             } else {
-                sp.tile_num + tile_y * 32
+                tile_num + tile_y * 32
             };
 
             for sx in start_x..end_x {
                 let ux = sx as usize;
-                if !sp.is_win && sp.prio >= obj_prio[ux] {
+                if !is_win && sp.prio >= obj_prio[ux] {
                     continue;
                 }
-                let local_x = sx - sp.ox;
-                let u = if sp.hflip {
-                    sp.w - 1 - local_x
-                } else {
-                    local_x
-                } as usize;
+                let local_x = sx - ox;
+                let u = if hflip { w - 1 - local_x } else { local_x } as usize;
                 let tile_x = u >> 3;
                 let px = u & 7;
 
-                let color = if sp.is_8bpp {
+                let color = if is_8bpp {
                     let t = row_tile_base + tile_x * 2;
                     let addr = 0x10000 + ((t & 0x3FF) * 32 + py * 8 + px);
                     if addr >= VRAM_SIZE {
@@ -583,31 +696,35 @@ fn render_sprites_on_line(
                     if idx == 0 {
                         continue;
                     }
-                    pal[sp.pal_base + idx]
+                    pal[pal_base + idx]
                 };
 
-                if sp.is_win {
-                    obj_win[ux] = true;
+                if is_win {
+                    obj_win[ux] = 1;
                 } else {
                     obj_color[ux] = color;
                     obj_prio[ux] = sp.prio;
-                    obj_semi[ux] = sp.semi;
-                    if sp.semi {
+                    obj_semi[ux] = u8::from(semi);
+                    if semi {
                         any_semi = true;
                     }
                 }
             }
         } else {
-            let ry = local_y - sp.bh / 2;
+            let ry = local_y - bh / 2;
+            let pa = sp.pa as i32;
+            let pb = sp.pb as i32;
+            let pc = sp.pc as i32;
+            let pd = sp.pd as i32;
             for sx in start_x..end_x {
                 let ux = sx as usize;
-                if !sp.is_win && sp.prio >= obj_prio[ux] {
+                if !is_win && sp.prio >= obj_prio[ux] {
                     continue;
                 }
-                let rx = (sx - sp.ox) - sp.bw / 2;
-                let u = ((sp.pa * rx + sp.pb * ry) >> 8) + sp.w / 2;
-                let v = ((sp.pc * rx + sp.pd * ry) >> 8) + sp.h / 2;
-                if u < 0 || v < 0 || u >= sp.w || v >= sp.h {
+                let rx = (sx - ox) - bw / 2;
+                let u = ((pa * rx + pb * ry) >> 8) + w / 2;
+                let v = ((pc * rx + pd * ry) >> 8) + h / 2;
+                if u < 0 || v < 0 || u >= w || v >= h {
                     continue;
                 }
                 let tx = u as usize;
@@ -617,11 +734,11 @@ fn render_sprites_on_line(
                 let px = tx & 7;
                 let py = ty & 7;
 
-                let color = if sp.is_8bpp {
+                let color = if is_8bpp {
                     let t = if mapping_1d {
-                        sp.tile_num + tile_y * ((sp.w as usize) >> 2) + tile_x * 2
+                        tile_num + tile_y * ((w as usize) >> 2) + tile_x * 2
                     } else {
-                        (sp.tile_num & !1) + tile_y * 32 + tile_x * 2
+                        (tile_num & !1) + tile_y * 32 + tile_x * 2
                     };
                     let addr = 0x10000 + ((t & 0x3FF) * 32 + py * 8 + px);
                     if addr >= VRAM_SIZE {
@@ -634,9 +751,9 @@ fn render_sprites_on_line(
                     pal[256 + idx]
                 } else {
                     let t = if mapping_1d {
-                        sp.tile_num + tile_y * ((sp.w as usize) >> 3) + tile_x
+                        tile_num + tile_y * ((w as usize) >> 3) + tile_x
                     } else {
-                        sp.tile_num + tile_y * 32 + tile_x
+                        tile_num + tile_y * 32 + tile_x
                     };
                     let addr = 0x10000 + ((t & 0x3FF) * 32 + py * 4 + (px >> 1));
                     if addr >= VRAM_SIZE {
@@ -651,16 +768,16 @@ fn render_sprites_on_line(
                     if idx == 0 {
                         continue;
                     }
-                    pal[sp.pal_base + idx]
+                    pal[pal_base + idx]
                 };
 
-                if sp.is_win {
-                    obj_win[ux] = true;
+                if is_win {
+                    obj_win[ux] = 1;
                 } else {
                     obj_color[ux] = color;
                     obj_prio[ux] = sp.prio;
-                    obj_semi[ux] = sp.semi;
-                    if sp.semi {
+                    obj_semi[ux] = u8::from(semi);
+                    if semi {
                         any_semi = true;
                     }
                 }
@@ -690,43 +807,41 @@ fn in_window(x: i32, y: i32, winh: u16, winv: u16) -> bool {
     in_x && in_y
 }
 
-/// Renders a complete GBA frame from `snap` into a linear ABGR1555 framebuffer.
-/// Uses tile-batched scanline rendering with bitmask wrapping and a direct priority-ordered
-/// Mode 0 fast path when windows & color effects are inactive.
-pub fn render_frame_abgr1555(snap: &PpuFrameSnapshot, out_fb: &mut [u16]) {
-    let wide = snap.wide_mode != 0 && out_fb.len() >= WIDE_WIDTH * GBA_HEIGHT;
-    let out_w = if wide { WIDE_WIDTH } else { GBA_WIDTH };
-    let x_offset = if wide { WIDE_MARGIN as i32 } else { 0 };
+/// Renders a complete GBA frame directly from bus VRAM/PRAM/OAM + per-scanline registers
+/// using `scratch` (pinned in PSP's 1-cycle 16 KB Scratchpad SRAM on hardware) and invokes
+/// `emit_row(y, row_pixels)` for each finished scanline (allowing direct VFPU burst writes
+/// into uncached PSP EDRAM with zero intermediate framebuffer, zero swizzle pass, and zero
+/// D-cache flushes!).
+pub fn render_direct_with_scratch<F>(
+    vram: &[u8],
+    pram: &[u8; PRAM_SIZE],
+    oam: &[u8; OAM_SIZE],
+    lines: &[ScanlineRegs; GBA_HEIGHT],
+    wide_mode: bool,
+    scratch: &mut PpuScratch,
+    mut emit_row: F,
+) where
+    F: FnMut(usize, &[u16]),
+{
+    let out_w = if wide_mode { WIDE_WIDTH } else { GBA_WIDTH };
+    let x_offset = if wide_mode { WIDE_MARGIN as i32 } else { 0 };
 
-    if out_fb.len() < out_w * GBA_HEIGHT {
-        return;
+    // Pre-convert 512 BGR555 palette entries to ABGR1555 once per frame into Scratchpad SRAM
+    for (i, slot) in scratch.pal.iter_mut().enumerate() {
+        *slot = u16::from_le_bytes([pram[i * 2], pram[i * 2 + 1]]) | 0x8000;
     }
+    let backdrop = scratch.pal[0];
 
-    // Pre-convert 512 BGR555 palette entries to ABGR1555 once per frame
-    let mut pal = [0u16; 512];
-    for (i, slot) in pal.iter_mut().enumerate() {
-        *slot = u16::from_le_bytes([snap.pram[i * 2], snap.pram[i * 2 + 1]]) | 0x8000;
-    }
-    let backdrop = pal[0];
+    // Pre-filter active OAM sprites once per frame into Scratchpad SRAM
+    let sprite_count = parse_active_oam(oam, &mut scratch.parsed_oam);
 
-    // Pre-filter active OAM sprites once per frame
-    let mut parsed_oam = [ParsedSprite::default(); 128];
-    let sprite_count = parse_active_oam(&snap.oam, &mut parsed_oam);
-    let active_sprites = &parsed_oam[..sprite_count];
-
-    let mut obj_color = [0u16; GBA_WIDTH];
-    let mut obj_prio = [4u8; GBA_WIDTH];
-    let mut obj_semi = [false; GBA_WIDTH];
-    let mut obj_win = [false; GBA_WIDTH];
-    let mut bg_bufs = [[0u16; WIDE_WIDTH]; 4];
-
-    for y in 0..GBA_HEIGHT {
-        let regs = &snap.lines[y];
-        let row_out = &mut out_fb[y * out_w..(y + 1) * out_w];
+    for (y, regs) in lines.iter().enumerate() {
+        let row_out = &mut scratch.row_scratch[..out_w];
 
         // Forced blank -> white
         if (regs.dispcnt & 0x0080) != 0 {
             row_out.fill(0xFFFF);
+            emit_row(y, row_out);
             continue;
         }
 
@@ -740,50 +855,58 @@ pub fn render_frame_abgr1555(snap: &PpuFrameSnapshot, out_fb: &mut [u16]) {
 
         let mut any_semi = false;
         if obj_enabled {
-            obj_color.fill(0);
-            obj_prio.fill(4);
-            obj_semi.fill(false);
+            scratch.obj_color.fill(0);
+            scratch.obj_prio.fill(4);
+            scratch.obj_semi.fill(0);
             if objw_en {
-                obj_win.fill(false);
+                scratch.obj_win.fill(0);
             }
             any_semi = render_sprites_on_line(
-                &snap.vram,
-                &pal,
-                active_sprites,
+                vram,
+                &scratch.pal,
+                &scratch.parsed_oam[..sprite_count],
                 regs,
                 y as i32,
-                &mut obj_color,
-                &mut obj_prio,
-                &mut obj_semi,
-                &mut obj_win,
+                &mut scratch.obj_color,
+                &mut scratch.obj_prio,
+                &mut scratch.obj_semi,
+                &mut scratch.obj_win,
             );
         }
 
         // ULTRA-FAST PATH: Mode 0 without windows, color blending, or semi-transparent sprites
-        // Paints layers back-to-front by priority directly into `row_out` in 8-pixel tile runs!
+        // Paints layers back-to-front by priority directly into Scratchpad SRAM `row_out`!
         if mode == 0 && !any_win && bld_mode == 0 && !any_semi {
             row_out.fill(backdrop);
             for prio in (0u8..4).rev() {
                 for bg in (0..4usize).rev() {
                     if (regs.dispcnt & (1 << (8 + bg))) != 0 && ((regs.bgcnt[bg] & 3) as u8) == prio
                     {
-                        draw_text_bg_line(&snap.vram, &pal, regs, bg, y as i32, x_offset, row_out);
+                        draw_text_bg_line(
+                            vram,
+                            &scratch.pal,
+                            regs,
+                            bg,
+                            y as i32,
+                            x_offset,
+                            row_out,
+                        );
                     }
                 }
                 if obj_enabled {
                     let dst_base = x_offset as usize;
                     for gx in 0..GBA_WIDTH {
-                        if obj_prio[gx] == prio && obj_color[gx] != 0 {
-                            row_out[dst_base + gx] = obj_color[gx];
+                        if scratch.obj_prio[gx] == prio && scratch.obj_color[gx] != 0 {
+                            row_out[dst_base + gx] = scratch.obj_color[gx];
                         }
                     }
                 }
             }
+            emit_row(y, row_out);
             continue;
         }
 
         // FULL COMPOSITING PATH (windows, fades, alpha blending, or Modes 1-5)
-        // Still uses tile-batched BG rendering with zero divisions!
         let mut bg_active = [false; 4];
         match mode {
             0..=2 => {
@@ -795,26 +918,26 @@ pub fn render_frame_abgr1555(snap: &PpuFrameSnapshot, out_fb: &mut [u16]) {
                         continue;
                     }
                     *active = true;
-                    bg_bufs[bg][..out_w].fill(0);
+                    scratch.bg_bufs[bg][..out_w].fill(0);
                     let is_affine = (mode == 1 && bg == 2) || (mode == 2 && bg >= 2);
                     if is_affine {
                         draw_affine_bg_line(
-                            &snap.vram,
-                            &pal,
+                            vram,
+                            &scratch.pal,
                             regs,
                             bg,
                             x_offset,
-                            &mut bg_bufs[bg][..out_w],
+                            &mut scratch.bg_bufs[bg][..out_w],
                         );
                     } else {
                         draw_text_bg_line(
-                            &snap.vram,
-                            &pal,
+                            vram,
+                            &scratch.pal,
                             regs,
                             bg,
                             y as i32,
                             x_offset,
-                            &mut bg_bufs[bg][..out_w],
+                            &mut scratch.bg_bufs[bg][..out_w],
                         );
                     }
                 }
@@ -822,20 +945,20 @@ pub fn render_frame_abgr1555(snap: &PpuFrameSnapshot, out_fb: &mut [u16]) {
             3 => {
                 if (regs.dispcnt & 0x0400) != 0 {
                     bg_active[2] = true;
-                    bg_bufs[2][..out_w].fill(0);
+                    scratch.bg_bufs[2][..out_w].fill(0);
                     let row_off = y * GBA_WIDTH * 2;
                     let dst_base = x_offset as usize;
                     for gx in 0..GBA_WIDTH {
                         let off = row_off + gx * 2;
-                        bg_bufs[2][dst_base + gx] =
-                            u16::from_le_bytes([snap.vram[off], snap.vram[off + 1]]) | 0x8000;
+                        scratch.bg_bufs[2][dst_base + gx] =
+                            u16::from_le_bytes([vram[off], vram[off + 1]]) | 0x8000;
                     }
                 }
             }
             4 => {
                 if (regs.dispcnt & 0x0400) != 0 {
                     bg_active[2] = true;
-                    bg_bufs[2][..out_w].fill(0);
+                    scratch.bg_bufs[2][..out_w].fill(0);
                     let page = if (regs.dispcnt & 0x0010) != 0 {
                         0xA000
                     } else {
@@ -844,16 +967,16 @@ pub fn render_frame_abgr1555(snap: &PpuFrameSnapshot, out_fb: &mut [u16]) {
                     let row_off = page + y * GBA_WIDTH;
                     let dst_base = x_offset as usize;
                     for gx in 0..GBA_WIDTH {
-                        let idx = snap.vram[row_off + gx] as usize;
+                        let idx = vram[row_off + gx] as usize;
                         if idx != 0 {
-                            bg_bufs[2][dst_base + gx] = pal[idx];
+                            scratch.bg_bufs[2][dst_base + gx] = scratch.pal[idx];
                         }
                     }
                 }
             }
             5 if y < 128 && (regs.dispcnt & 0x0400) != 0 => {
                 bg_active[2] = true;
-                bg_bufs[2][..out_w].fill(0);
+                scratch.bg_bufs[2][..out_w].fill(0);
                 let page = if (regs.dispcnt & 0x0010) != 0 {
                     0xA000
                 } else {
@@ -863,8 +986,8 @@ pub fn render_frame_abgr1555(snap: &PpuFrameSnapshot, out_fb: &mut [u16]) {
                 let dst_base = x_offset as usize;
                 for gx in 0..160 {
                     let off = row_off + gx * 2;
-                    bg_bufs[2][dst_base + gx] =
-                        u16::from_le_bytes([snap.vram[off], snap.vram[off + 1]]) | 0x8000;
+                    scratch.bg_bufs[2][dst_base + gx] =
+                        u16::from_le_bytes([vram[off], vram[off + 1]]) | 0x8000;
                 }
             }
             _ => {}
@@ -889,7 +1012,7 @@ pub fn render_frame_abgr1555(snap: &PpuFrameSnapshot, out_fb: &mut [u16]) {
                     (regs.winin & 0x3F) as u8
                 } else if win1_en && in_window(x, y as i32, regs.win1h, regs.win1v) {
                     ((regs.winin >> 8) & 0x3F) as u8
-                } else if objw_en && obj_win[x as usize] {
+                } else if objw_en && scratch.obj_win[x as usize] != 0 {
                     ((regs.winout >> 8) & 0x3F) as u8
                 } else {
                     (regs.winout & 0x3F) as u8
@@ -908,7 +1031,7 @@ pub fn render_frame_abgr1555(snap: &PpuFrameSnapshot, out_fb: &mut [u16]) {
 
             for bg in 0..4usize {
                 if bg_active[bg] && (win_mask & (1 << bg)) != 0 {
-                    let c = bg_bufs[bg][ox];
+                    let c = scratch.bg_bufs[bg][ox];
                     if c != 0 {
                         push_layer(
                             &mut top,
@@ -926,16 +1049,16 @@ pub fn render_frame_abgr1555(snap: &PpuFrameSnapshot, out_fb: &mut [u16]) {
 
             if obj_enabled && in_gba && (win_mask & 0x10) != 0 {
                 let gx = x as usize;
-                let oc = obj_color[gx];
+                let oc = scratch.obj_color[gx];
                 if oc != 0 {
                     push_layer(
                         &mut top,
                         &mut bot,
                         PixelSlot {
                             color: oc,
-                            prio: obj_prio[gx],
+                            prio: scratch.obj_prio[gx],
                             layer: LAYER_OBJ,
-                            semi_transparent: obj_semi[gx],
+                            semi_transparent: scratch.obj_semi[gx] != 0,
                         },
                     );
                 }
@@ -958,7 +1081,30 @@ pub fn render_frame_abgr1555(snap: &PpuFrameSnapshot, out_fb: &mut [u16]) {
                 top.color
             };
         }
+
+        emit_row(y, row_out);
     }
+}
+
+/// Renders a complete GBA frame from `snap` into a linear ABGR1555 framebuffer.
+pub fn render_frame_abgr1555(snap: &PpuFrameSnapshot, out_fb: &mut [u16]) {
+    let wide = snap.wide_mode != 0 && out_fb.len() >= WIDE_WIDTH * GBA_HEIGHT;
+    let out_w = if wide { WIDE_WIDTH } else { GBA_WIDTH };
+    if out_fb.len() < out_w * GBA_HEIGHT {
+        return;
+    }
+    let mut scratch = PpuScratch::boxed_new();
+    render_direct_with_scratch(
+        &snap.vram,
+        &snap.pram,
+        &snap.oam,
+        &snap.lines,
+        wide,
+        &mut scratch,
+        |y, row| {
+            out_fb[y * out_w..(y + 1) * out_w].copy_from_slice(row);
+        },
+    );
 }
 
 /// Swizzles a linear 16-bit texture (`width` pixels wide, `height` rows; `width` multiple of 8,
@@ -1130,5 +1276,64 @@ mod tests {
         render_frame_abgr1555(&snap, &mut fb);
         assert_eq!(fb[0], 0x801F);
         assert_eq!(fb[7], 0x83E0);
+    }
+
+    #[test]
+    fn direct_scratchpad_renderer_matches_snapshot_renderer_in_standard_and_wide_modes() {
+        let mut snap = PpuFrameSnapshot::boxed_new();
+        for line in &mut snap.lines {
+            line.dispcnt = 0x1340; // Mode 0, BG0 + BG1 + OBJ 1D
+            line.bgcnt[0] = 0x0101;
+            line.bgcnt[1] = 0x0200;
+            line.bghofs[0] = 8;
+        }
+        snap.pram[2..4].copy_from_slice(&0x001Fu16.to_le_bytes());
+        snap.pram[4..6].copy_from_slice(&0x03E0u16.to_le_bytes());
+        snap.pram[512 + 2..512 + 4].copy_from_slice(&0x7C00u16.to_le_bytes());
+        snap.vram[32..64].fill(0x11);
+        snap.vram[64..96].fill(0x22);
+        snap.vram[0x10020..0x10040].fill(0x11);
+        for tx in 0..32usize {
+            let off = 0x0800 + tx * 2;
+            snap.vram[off..off + 2].copy_from_slice(&1u16.to_le_bytes());
+        }
+        snap.vram[0x1000..0x1002].copy_from_slice(&2u16.to_le_bytes());
+        snap.oam[0..2].copy_from_slice(&0u16.to_le_bytes());
+        snap.oam[2..4].copy_from_slice(&16u16.to_le_bytes());
+        snap.oam[4..6].copy_from_slice(&1u16.to_le_bytes());
+
+        let mut scratch = PpuScratch::boxed_new();
+
+        // Standard 240x160
+        snap.wide_mode = 0;
+        let mut expected = alloc::vec![0u16; GBA_WIDTH * GBA_HEIGHT];
+        render_frame_abgr1555(&snap, &mut expected);
+        let mut direct = alloc::vec![0u16; GBA_WIDTH * GBA_HEIGHT];
+        render_direct_with_scratch(
+            &snap.vram,
+            &snap.pram,
+            &snap.oam,
+            &snap.lines,
+            false,
+            &mut scratch,
+            |y, row| direct[y * GBA_WIDTH..(y + 1) * GBA_WIDTH].copy_from_slice(row),
+        );
+        assert_eq!(direct, expected);
+
+        // SmartWide 282x160
+        snap.wide_mode = 1;
+        let mut expected_w = alloc::vec![0u16; WIDE_WIDTH * GBA_HEIGHT];
+        render_frame_abgr1555(&snap, &mut expected_w);
+        let mut direct_w = alloc::vec![0u16; WIDE_WIDTH * GBA_HEIGHT];
+        render_direct_with_scratch(
+            &snap.vram,
+            &snap.pram,
+            &snap.oam,
+            &snap.lines,
+            true,
+            &mut scratch,
+            |y, row| direct_w[y * WIDE_WIDTH..(y + 1) * WIDE_WIDTH].copy_from_slice(row),
+        );
+        assert_eq!(direct_w, expected_w);
     }
 }

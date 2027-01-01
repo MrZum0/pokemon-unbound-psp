@@ -48,7 +48,24 @@ pub unsafe fn memcpy_vfpu(dst: *mut u8, src: *const u8, len: usize) {
         }
     }
 
-    let rem = len & 63;
+    let mut rem = len & 63;
+    while rem >= 16 {
+        unsafe {
+            core::arch::asm!(
+                ".set push",
+                ".set noreorder",
+                ".word 0xD8A00000", // lv.q C000, 0($a1)
+                ".word 0xF8800000", // sv.q C000, 0($a0)
+                ".set pop",
+                in("$4") d,
+                in("$5") s,
+                options(nostack),
+            );
+            s = s.add(16);
+            d = d.add(16);
+            rem -= 16;
+        }
+    }
     if rem > 0 {
         unsafe {
             core::ptr::copy_nonoverlapping(s, d, rem);

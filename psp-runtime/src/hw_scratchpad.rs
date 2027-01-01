@@ -2,11 +2,23 @@
 //!
 //! Per TheMrIron2's PSP Survival Guide, `THREAD_ATTR_SCRATCH_SRAM` is a historical
 //! PSPSDK bug that never existed in Sony firmware; the 16 KB SRAM is accessed directly
-//! at physical/virtual address `0x0001_0000` (16,384 bytes) to reduce D-Cache/I-Cache pressure.
+//! at physical/virtual address `0x0001_0000` (16,384 bytes) to eliminate Allegrex
+//! 16 KB D-Cache thrashing during PPU scanline compositing.
+//!
+//! Layout inside `0x0001_0000..0x0001_4000` (16 KB):
+//! - `0x0001_0000..0x0001_0040` (64 B): `ScratchpadHotState` telemetry
+//! - `0x0001_0040..0x0001_2800` (~9.1 KB): `PpuScratch` (palette, parsed OAM, BG/OBJ scanline buffers, row_scratch)
+
+use alloc::boxed::Box;
+use unbound_core::gba::ppu::PpuScratch;
 
 pub const SCRATCHPAD_ADDR: usize = 0x0001_0000;
-const _SCRATCHPAD_SIZE_ASSERT: () =
-    assert!(core::mem::size_of::<ScratchpadHotState>() <= 16 * 1024);
+pub const SCRATCHPAD_PPU_OFFSET: usize = 64;
+
+const _SCRATCHPAD_LAYOUT_ASSERT: () = assert!(
+    core::mem::size_of::<ScratchpadHotState>() <= SCRATCHPAD_PPU_OFFSET
+        && SCRATCHPAD_PPU_OFFSET + core::mem::size_of::<PpuScratch>() <= 16 * 1024
+);
 
 /// Hot per-frame telemetry & timing counters pinned in 16 KB Scratchpad SRAM
 /// to avoid polluting Allegrex's tiny 16 KB Data Cache during GBA execution.
@@ -34,8 +46,8 @@ pub struct ScratchpadHotState {
 const SCRATCH_MAGIC: u32 = 0x5542_5350; // "UBSP"
 
 /// Initializes the Scratchpad SRAM state block if accessible on hardware.
-/// Returns a raw pointer to Scratchpad (or fallback static buffer if unavailable).
-pub fn init_scratchpad() -> *mut ScratchpadHotState {
+/// Returns `(hot_state_ptr, sram_hardware_available)`.
+pub fn init_scratchpad() -> (*mut ScratchpadHotState, bool) {
     static mut FALLBACK_HOT: ScratchpadHotState = ScratchpadHotState {
         magic: SCRATCH_MAGIC,
         frame_counter: 0,
@@ -60,9 +72,26 @@ pub fn init_scratchpad() -> *mut ScratchpadHotState {
             core::ptr::write_volatile(&raw mut (*ptr).me_render_us, 0);
             core::ptr::write_volatile(&raw mut (*ptr).vme_audio_us, 0);
             core::ptr::write_volatile(&raw mut (*ptr).fps_x10, 600);
-            return ptr;
+            return (ptr, true);
         }
     }
 
-    &raw mut FALLBACK_HOT
+    (&raw mut FALLBACK_HOT, false)
+}
+
+/// Pins the ~9.1 KB `PpuScratch` working set directly inside 1-cycle 16 KB Scratchpad SRAM
+/// at `0x0001_0040` (64-byte aligned for VFPU `lv.q`), falling back to a heap `Box<PpuScratch>`
+/// if Scratchpad SRAM is unavailable. Never places a large buffer in `.bss`.
+pub fn init_ppu_scratch(sram_available: bool) -> (*mut PpuScratch, Option<Box<PpuScratch>>) {
+    if sram_available {
+        let ptr = (SCRATCHPAD_ADDR + SCRATCHPAD_PPU_OFFSET) as *mut PpuScratch;
+        unsafe {
+            core::ptr::write_bytes(ptr as *mut u8, 0, core::mem::size_of::<PpuScratch>());
+        }
+        (ptr, None)
+    } else {
+        let mut boxed = PpuScratch::boxed_new();
+        let ptr = &mut *boxed as *mut PpuScratch;
+        (ptr, Some(boxed))
+    }
 }

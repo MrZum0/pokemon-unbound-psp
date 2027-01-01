@@ -235,21 +235,47 @@ impl Arm7Tdmi {
         res
     }
 
+    #[inline(always)]
+    pub fn at_intr_wait_point(&self, bus: &GbaBus) -> bool {
+        bus.intr_wait_mask != 0
+            && self.ctx.r[15] == bus.intr_wait_pc
+            && self.ctx.r[13] == bus.intr_wait_sp
+            && (self.ctx.cpsr & 0x3F) == bus.intr_wait_mode
+    }
+
+    /// Evaluates pending `SWI 0x04`/`0x05` (`IntrWait`/`VBlankIntrWait`) ONLY when execution
+    /// has returned to the caller's exact return point (`PC`, `SP`, and mode/Thumb state),
+    /// so `pokefirered`'s `intr_main` can safely switch from `MODE_IRQ` to `MODE_SYS` while
+    /// servicing interrupts without being prematurely halted.
+    /// Returns `true` if the CPU should stay halted waiting for the next IRQ.
+    #[inline(always)]
+    pub fn poll_intr_wait(&mut self, bus: &mut GbaBus) -> bool {
+        if !self.at_intr_wait_point(bus) {
+            return false;
+        }
+        let bios_if = bus.read16(0x0300_7FF8);
+        if (bios_if & bus.intr_wait_mask) != 0 {
+            bus.write16(0x0300_7FF8, bios_if & !bus.intr_wait_mask);
+            bus.intr_wait_mask = 0;
+            bus.halted = false;
+            if bus.intr_wait_saved_i {
+                self.ctx.cpsr |= FLAG_I;
+                bus.intr_wait_saved_i = false;
+            }
+            false
+        } else {
+            bus.halted = true;
+            true
+        }
+    }
+
     pub fn step(&mut self, bus: &mut GbaBus) -> u32 {
         if bus.pending_irq() && (self.ctx.cpsr & FLAG_I) == 0 {
             self.trigger_irq(bus);
             return 4;
         }
-        if bus.intr_wait_mask != 0 && (self.ctx.cpsr & 0x1F) != MODE_IRQ {
-            let bios_if = bus.read16(0x0300_7FF8);
-            if (bios_if & bus.intr_wait_mask) != 0 {
-                bus.write16(0x0300_7FF8, bios_if & !bus.intr_wait_mask);
-                bus.intr_wait_mask = 0;
-                bus.halted = false;
-            } else {
-                bus.halted = true;
-                return 8;
-            }
+        if self.poll_intr_wait(bus) {
+            return 8;
         }
         if bus.halted {
             return 8;
@@ -1231,13 +1257,26 @@ impl Arm7Tdmi {
                 if (flags & 0x10) != 0 {
                     bus.oam.fill(0);
                 }
+                if (flags & 0x20) != 0 {
+                    bus.reset_sio_regs();
+                }
+                if (flags & 0x40) != 0 {
+                    bus.reset_sound_regs();
+                }
+                if (flags & 0x80) != 0 {
+                    bus.reset_other_io_regs();
+                }
             }
             0x02 => {
-                // Halt
-                bus.halted = true;
+                // Halt: wakes immediately if any enabled IRQ is already pending (regardless of IME/CPSR.I)
+                if (bus.ie & bus.irq_flags) == 0 {
+                    bus.halted = true;
+                }
             }
             0x04 | 0x05 => {
-                // IntrWait / VBlankIntrWait: keep waiting across unrelated IRQs until wait_mask arrives
+                // IntrWait / VBlankIntrWait: keep waiting across unrelated IRQs until wait_mask
+                // arrives. Records exact return point (PC, SP, mode/Thumb) so pokefirered's
+                // intr_main can switch to MODE_SYS during IRQ handling without halting prematurely.
                 let wait_mask = if swi == 0x05 {
                     1u16
                 } else {
@@ -1249,9 +1288,19 @@ impl Arm7Tdmi {
                 if discard {
                     bus.write16(0x0300_7FF8, bios_if & !wait_mask);
                     bus.intr_wait_mask = wait_mask;
+                    bus.intr_wait_pc = self.ctx.r[15];
+                    bus.intr_wait_sp = self.ctx.r[13];
+                    bus.intr_wait_mode = self.ctx.cpsr & 0x3F;
+                    bus.intr_wait_saved_i = (self.ctx.cpsr & FLAG_I) != 0;
+                    self.ctx.cpsr &= !FLAG_I;
                     bus.halted = true;
                 } else if (bios_if & wait_mask) == 0 {
                     bus.intr_wait_mask = wait_mask;
+                    bus.intr_wait_pc = self.ctx.r[15];
+                    bus.intr_wait_sp = self.ctx.r[13];
+                    bus.intr_wait_mode = self.ctx.cpsr & 0x3F;
+                    bus.intr_wait_saved_i = (self.ctx.cpsr & FLAG_I) != 0;
+                    self.ctx.cpsr &= !FLAG_I;
                     bus.halted = true;
                 } else {
                     bus.write16(0x0300_7FF8, bios_if & !wait_mask);
@@ -1312,6 +1361,10 @@ impl Arm7Tdmi {
                     }
                 }
             }
+            0x0D => {
+                // GetBiosChecksum (official GBA BIOS checksum)
+                self.ctx.r[0] = 0xBAAE_187F;
+            }
             0x0E => {
                 // BgAffineSet
                 let mut src = self.ctx.r[0];
@@ -1365,15 +1418,62 @@ impl Arm7Tdmi {
                     dst = dst.wrapping_add(stride * 4);
                 }
             }
-            0x11 | 0x12 => {
-                // Zero-allocation streaming LZ77UnCompWram (8-bit) / LZ77UnCompVram (16-bit)
-                // using a 4 KB ring window (exact GBA 12-bit max LZ77 back-reference distance).
+            0x10 => {
+                // BitUnPack(src, dst, info)
                 let mut src = self.ctx.r[0];
                 let mut dst = self.ctx.r[1];
-                let hdr = bus.read32(src);
+                let info = self.ctx.r[2];
+                let src_len = (bus.read8(info) as usize) | ((bus.read8(info + 1) as usize) << 8);
+                let src_w = bus.read8(info + 2) as u32;
+                let dst_w = bus.read8(info + 3) as u32;
+                let data_off_raw = (bus.read8(info + 4) as u32)
+                    | ((bus.read8(info + 5) as u32) << 8)
+                    | ((bus.read8(info + 6) as u32) << 16)
+                    | ((bus.read8(info + 7) as u32) << 24);
+                let zero_flag = (data_off_raw & 0x8000_0000) != 0;
+                let data_off = data_off_raw & 0x7FFF_FFFF;
+
+                if matches!(src_w, 1 | 2 | 4 | 8) && matches!(dst_w, 1 | 2 | 4 | 8 | 16 | 32) {
+                    let src_mask = (1u32 << src_w) - 1;
+                    let mut out_word = 0u32;
+                    let mut out_bits = 0u32;
+                    for _ in 0..src_len {
+                        let byte = bus.read8(src) as u32;
+                        src = src.wrapping_add(1);
+                        let mut bit = 0u32;
+                        while bit < 8 {
+                            let mut val = (byte >> bit) & src_mask;
+                            if val != 0 || zero_flag {
+                                val = val.wrapping_add(data_off);
+                            }
+                            out_word |= val << out_bits;
+                            out_bits += dst_w;
+                            if out_bits >= 32 {
+                                bus.write32(dst, out_word);
+                                dst = dst.wrapping_add(4);
+                                out_word = 0;
+                                out_bits = 0;
+                            }
+                            bit += src_w;
+                        }
+                    }
+                    if out_bits > 0 {
+                        bus.write32(dst, out_word);
+                    }
+                }
+            }
+            0x11 | 0x12 => {
+                // Zero-allocation streaming LZ77UnCompWram (8-bit) / LZ77UnCompVram (16-bit)
+                // Reads header byte-by-byte so unaligned compressed ROM assets decompress cleanly.
+                let mut src = self.ctx.r[0];
+                let mut dst = self.ctx.r[1];
+                let h0 = bus.read8(src) as u32;
+                let h1 = bus.read8(src.wrapping_add(1)) as u32;
+                let h2 = bus.read8(src.wrapping_add(2)) as u32;
+                let h3 = bus.read8(src.wrapping_add(3)) as u32;
                 src = src.wrapping_add(4);
-                let out_len = ((hdr >> 8) & 0x00FF_FFFF) as usize;
-                if (hdr & 0xF0) == 0x10 && out_len > 0 && out_len <= 128 * 1024 {
+                let out_len = (h1 | (h2 << 8) | (h3 << 16)) as usize;
+                if (h0 & 0xF0) == 0x10 && out_len > 0 && out_len <= 256 * 1024 {
                     let vram_16 = swi == 0x12;
                     let mut ring = [0u8; 4096];
                     let mut written = 0usize;
@@ -1450,14 +1550,84 @@ impl Arm7Tdmi {
                     }
                 }
             }
+            0x13 => {
+                // HuffUnComp (4-bit or 8-bit GBA BIOS Huffman decompression)
+                let src0 = self.ctx.r[0];
+                let mut dst = self.ctx.r[1];
+                let h0 = bus.read8(src0);
+                let bit_depth = (h0 & 0x0F) as u32;
+                let out_len = (bus.read8(src0.wrapping_add(1)) as usize)
+                    | ((bus.read8(src0.wrapping_add(2)) as usize) << 8)
+                    | ((bus.read8(src0.wrapping_add(3)) as usize) << 16);
+                if (h0 & 0xF0) == 0x20
+                    && matches!(bit_depth, 4 | 8)
+                    && out_len > 0
+                    && out_len <= 256 * 1024
+                {
+                    let tree_size = ((bus.read8(src0.wrapping_add(4)) as u32) + 1) * 2;
+                    let tree_root = src0.wrapping_add(5);
+                    let mut stream = src0.wrapping_add(4 + tree_size);
+                    let mut written = 0usize;
+                    let mut out_word = 0u32;
+                    let mut out_bits = 0u32;
+                    let mut node_addr = tree_root;
+                    let mut bits_left = 0u32;
+                    let mut cur_bits = 0u32;
+
+                    while written < out_len {
+                        if bits_left == 0 {
+                            cur_bits = (bus.read8(stream) as u32)
+                                | ((bus.read8(stream.wrapping_add(1)) as u32) << 8)
+                                | ((bus.read8(stream.wrapping_add(2)) as u32) << 16)
+                                | ((bus.read8(stream.wrapping_add(3)) as u32) << 24);
+                            stream = stream.wrapping_add(4);
+                            bits_left = 32;
+                        }
+                        let bit = (cur_bits >> 31) & 1;
+                        cur_bits <<= 1;
+                        bits_left -= 1;
+
+                        let node = bus.read8(node_addr);
+                        let is_leaf = if bit == 0 {
+                            (node & 0x80) != 0
+                        } else {
+                            (node & 0x40) != 0
+                        };
+                        let next_addr = (node_addr & !1)
+                            .wrapping_add((((node & 0x3F) as u32) + 1) * 2)
+                            .wrapping_add(bit);
+                        if is_leaf {
+                            let val = bus.read8(next_addr) as u32;
+                            out_word |= (val & ((1 << bit_depth) - 1)) << out_bits;
+                            out_bits += bit_depth;
+                            if out_bits == 32 {
+                                bus.write32(dst, out_word);
+                                dst = dst.wrapping_add(4);
+                                written += 4;
+                                out_word = 0;
+                                out_bits = 0;
+                            }
+                            node_addr = tree_root;
+                        } else {
+                            node_addr = next_addr;
+                        }
+                    }
+                    if out_bits > 0 {
+                        bus.write32(dst, out_word);
+                    }
+                }
+            }
             0x14 | 0x15 => {
                 // Zero-allocation streaming RLUnCompWram (8-bit) / RLUnCompVram (16-bit)
                 let mut src = self.ctx.r[0];
                 let mut dst = self.ctx.r[1];
-                let hdr = bus.read32(src);
+                let h0 = bus.read8(src) as u32;
+                let h1 = bus.read8(src.wrapping_add(1)) as u32;
+                let h2 = bus.read8(src.wrapping_add(2)) as u32;
+                let h3 = bus.read8(src.wrapping_add(3)) as u32;
                 src = src.wrapping_add(4);
-                let out_len = ((hdr >> 8) & 0x00FF_FFFF) as usize;
-                if (hdr & 0xF0) == 0x30 && out_len > 0 && out_len <= 128 * 1024 {
+                let out_len = (h1 | (h2 << 8) | (h3 << 16)) as usize;
+                if (h0 & 0xF0) == 0x30 && out_len > 0 && out_len <= 256 * 1024 {
                     let vram_16 = swi == 0x15;
                     let mut written = 0usize;
                     let mut pending_lo = 0u8;
@@ -1511,10 +1681,64 @@ impl Arm7Tdmi {
                     }
                 }
             }
+            0x16 | 0x17 => {
+                // Diff8bitUnFilterWram / Diff8bitUnFilterVram
+                let mut src = self.ctx.r[0];
+                let mut dst = self.ctx.r[1];
+                let h0 = bus.read8(src);
+                let out_len = (bus.read8(src.wrapping_add(1)) as usize)
+                    | ((bus.read8(src.wrapping_add(2)) as usize) << 8)
+                    | ((bus.read8(src.wrapping_add(3)) as usize) << 16);
+                src = src.wrapping_add(4);
+                if (h0 & 0xF0) == 0x80 && out_len > 0 && out_len <= 256 * 1024 {
+                    let vram_16 = swi == 0x17;
+                    let mut acc = 0u8;
+                    let mut pending_lo = 0u8;
+                    for i in 0..out_len {
+                        acc = acc.wrapping_add(bus.read8(src));
+                        src = src.wrapping_add(1);
+                        if vram_16 {
+                            if (i & 1) == 0 {
+                                pending_lo = acc;
+                            } else {
+                                bus.write16(dst, (pending_lo as u16) | ((acc as u16) << 8));
+                                dst = dst.wrapping_add(2);
+                            }
+                        } else {
+                            bus.write8(dst, acc);
+                            dst = dst.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+            0x18 => {
+                // Diff16bitUnFilter
+                let mut src = self.ctx.r[0];
+                let mut dst = self.ctx.r[1];
+                let h0 = bus.read8(src);
+                let out_len = (bus.read8(src.wrapping_add(1)) as usize)
+                    | ((bus.read8(src.wrapping_add(2)) as usize) << 8)
+                    | ((bus.read8(src.wrapping_add(3)) as usize) << 16);
+                src = src.wrapping_add(4);
+                if (h0 & 0xF0) == 0x80 && out_len > 0 && out_len <= 256 * 1024 {
+                    let mut acc = 0u16;
+                    for _ in 0..(out_len / 2) {
+                        let d = (bus.read8(src) as u16)
+                            | ((bus.read8(src.wrapping_add(1)) as u16) << 8);
+                        src = src.wrapping_add(2);
+                        acc = acc.wrapping_add(d);
+                        bus.write16(dst, acc);
+                        dst = dst.wrapping_add(2);
+                    }
+                }
+            }
             0x1F => {
                 // MidiKey2Freq(WaveData *wa, u8 mk, u8 fp) -> u32
                 let wave_ptr = self.ctx.r[0];
-                let base_freq = bus.read32(wave_ptr.wrapping_add(4));
+                let base_freq = (bus.read8(wave_ptr.wrapping_add(4)) as u32)
+                    | ((bus.read8(wave_ptr.wrapping_add(5)) as u32) << 8)
+                    | ((bus.read8(wave_ptr.wrapping_add(6)) as u32) << 16)
+                    | ((bus.read8(wave_ptr.wrapping_add(7)) as u32) << 24);
                 let mk = (self.ctx.r[1] & 0xFF) as u8;
                 let fp = (self.ctx.r[2] & 0xFF) as u8;
                 self.ctx.r[0] = swi_midi_key_to_freq(base_freq, mk, fp);
@@ -1614,5 +1838,119 @@ mod tests {
             cpu.step(&mut bus);
         }
         assert_eq!(cpu.ctx.r[4], 0x77);
+    }
+
+    #[test]
+    fn swi_lz77_unaligned_src_bitunpack_checksum_and_halt_with_ime_zero() {
+        let mut rom = alloc::vec![0u8; 0x400];
+        // Place valid LZ77 stream at UNALIGNED offset 0x102 (mod 4 == 2!)
+        let lz_stream: [u8; 11] = [
+            0x10, 0x08, 0x00, 0x00, 0x08, b'A', b'B', b'C', b'D', 0x10, 0x03,
+        ];
+        rom[0x102..0x102 + lz_stream.len()].copy_from_slice(&lz_stream);
+
+        let mut bus = GbaBus::new(RomBacking::InMemory(rom));
+        let mut cpu = Arm7Tdmi::new();
+        cpu.reset_skip_bios();
+
+        // 1. SWI 0x11 LZ77UnCompWram from unaligned ROM address 0x0800_0102 -> EWRAM 0x0200_0000
+        cpu.ctx.r[0] = 0x0800_0102;
+        cpu.ctx.r[1] = 0x0200_0000;
+        cpu.handle_swi(0x11, &mut bus);
+        assert_eq!(&bus.ewram[..8], b"ABCDABCD");
+
+        // 2. SWI 0x0D GetBiosChecksum -> standard GBA BIOS checksum 0xBAAE_187F
+        cpu.handle_swi(0x0D, &mut bus);
+        assert_eq!(cpu.ctx.r[0], 0xBAAE_187F);
+
+        // 3. SWI 0x10 BitUnPack (1bpp -> 4bpp with data_offset=1)
+        bus.ewram[0x100] = 0b0000_0101;
+        bus.write16(0x0200_0200, 1);
+        bus.write8(0x0200_0202, 1);
+        bus.write8(0x0200_0203, 4);
+        bus.write32(0x0200_0204, 1);
+        cpu.ctx.r[0] = 0x0200_0100;
+        cpu.ctx.r[1] = 0x0200_0300;
+        cpu.ctx.r[2] = 0x0200_0200;
+        cpu.handle_swi(0x10, &mut bus);
+        assert_eq!(bus.read32(0x0200_0300), 0x0000_0202);
+
+        // 4. SWI 0x02 Halt must NOT stay halted when (IE & IF) != 0 even if IME == 0
+        bus.ime = 0;
+        bus.ie = crate::gba::bus::IRQ_VBLANK;
+        bus.irq_flags = crate::gba::bus::IRQ_VBLANK;
+        cpu.handle_swi(0x02, &mut bus);
+        assert!(!bus.halted);
+    }
+
+    #[test]
+    fn vblank_intr_wait_allows_pokefirered_intr_main_to_run_in_sys_mode() {
+        let mut rom = alloc::vec![0u8; 0x200];
+        // ARM entry: switch to Thumb at 0x0800_0020
+        rom[0..4].copy_from_slice(&0xE3A0_0408u32.to_le_bytes()); // MOV r0, #0x08000000
+        rom[4..8].copy_from_slice(&0xE280_0021u32.to_le_bytes()); // ADD r0, r0, #0x21
+        rom[8..12].copy_from_slice(&0xE12F_FF10u32.to_le_bytes()); // BX r0
+        // Thumb at 0x0800_0020: SWI 0x05 (VBlankIntrWait), then MOV r4, #0x5A
+        rom[0x20..0x22].copy_from_slice(&0xDF05u16.to_le_bytes());
+        rom[0x22..0x24].copy_from_slice(&0x245Au16.to_le_bytes());
+
+        // Emulate pokefirered src/crt0.s intr_main:
+        // Saves spsr/lr on sp_irq, switches to MODE_SYS (0x1F) with I=0, updates BIOS_IF (0x03007FF8)
+        // and sets [0x03000100] = 0x1234, switches back to MODE_IRQ (0x92), restores spsr/lr, BX lr.
+        let irq_handler: [u32; 17] = [
+            0xE14F_0000, // 0x80: MRS r0, spsr
+            0xE92D_4001, // 0x84: STMDB sp!, {r0, lr}
+            0xE59F_0030, // 0x88: LDR r0, [pc, #48] -> 0x04000202 (at 0x88+8+48 = 0xC0)
+            0xE1D0_10B0, // 0x8C: LDRH r1, [r0]
+            0xE1C0_10B0, // 0x90: STRH r1, [r0]
+            0xE321_F01F, // 0x94: MSR cpsr_c, #0x1F (MODE_SYS, I=0, exact crt0.s transition!)
+            0xE92D_4000, // 0x98: STMDB sp!, {lr}
+            0xE59F_2020, // 0x9C: LDR r2, [pc, #32] -> 0x03007FF8 (at 0x9C+8+32 = 0xC4)
+            0xE1D2_30B0, // 0xA0: LDRH r3, [r2]
+            0xE183_3001, // 0xA4: ORR r3, r3, r1
+            0xE1C2_30B0, // 0xA8: STRH r3, [r2]
+            0xE8BD_4000, // 0xAC: LDMIA sp!, {lr}
+            0xE321_F092, // 0xB0: MSR cpsr_c, #0x92 (back to MODE_IRQ, I=1)
+            0xE8BD_4001, // 0xB4: LDMIA sp!, {r0, lr}
+            0xE169_F000, // 0xB8: MSR spsr_cf, r0
+            0xE12F_FF1E, // 0xBC: BX lr
+            0x0400_0202, // 0xC0
+        ];
+        for (i, w) in irq_handler.iter().enumerate() {
+            rom[0x80 + i * 4..0x80 + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        rom[0xC4..0xC8].copy_from_slice(&0x0300_7FF8u32.to_le_bytes());
+
+        let mut bus = GbaBus::new(RomBacking::InMemory(rom));
+        bus.write32(0x0300_7FFC, 0x0800_0080);
+        bus.ie = crate::gba::bus::IRQ_VBLANK | crate::gba::bus::IRQ_HBLANK;
+        bus.ime = 1;
+
+        let mut cpu = Arm7Tdmi::new();
+        cpu.reset_skip_bios();
+
+        for _ in 0..4 {
+            cpu.step(&mut bus);
+        }
+        assert!(bus.halted);
+
+        // Fire HBlank first: intr_main switches to MODE_SYS, runs completely, returns to VBlankIntrWait -> stays halted!
+        bus.raise_irq(crate::gba::bus::IRQ_HBLANK);
+        for _ in 0..40 {
+            cpu.step(&mut bus);
+        }
+        assert_eq!(cpu.ctx.r[4], 0);
+        assert!(bus.halted);
+
+        // Fire VBlank: intr_main switches to MODE_SYS, writes BIOS_IF bit 0, returns -> main resumes MOV r4, #0x5A!
+        bus.raise_irq(crate::gba::bus::IRQ_VBLANK);
+        for _ in 0..40 {
+            cpu.step(&mut bus);
+        }
+        assert_eq!(
+            cpu.ctx.r[4], 0x5A,
+            "VBlankIntrWait froze pokefirered intr_main after MODE_SYS switch!"
+        );
+        assert!(!bus.halted);
     }
 }

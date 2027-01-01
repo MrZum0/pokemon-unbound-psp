@@ -105,11 +105,11 @@ dependencies = [
 
 [[package]]
 name = "unbound-core"
-version = "0.1.3"
+version = "0.2.0"
 
 [[package]]
 name = "unbound-psp-runtime"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "psp",
  "unbound-core",

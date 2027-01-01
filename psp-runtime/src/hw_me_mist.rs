@@ -1,17 +1,18 @@
-//! Zero-Double-Copy GBA PPU + Single-Pass PSP Texture Swizzle + Batched Audio Pipeline.
+//! Zero-Copy Scratchpad-to-Uncached-EDRAM GBA PPU + Batched Audio Pipeline.
 //!
-//! Renders directly from `&PpuFrameSnapshot` (eliminating the redundant 96 KB VRAM copy),
-//! swizzles only the active 160 scanlines in a single pass (`256x160` = 80 KB in standard
-//! modes, `512x160` = 160 KB in SmartWide), and mixes the full ~738-sample GBA frame batch.
+//! Architecture guided by ShoshinFauteux/GBAdhoc (ADR-0034) and TheMrIron2's PSP Survival Guide:
+//! - Renders directly from GBA bus VRAM/PRAM/OAM using `PpuScratch` in 1-cycle 16 KB Scratchpad SRAM
+//! - Streams each finished scanline via VFPU quad-word (`lv.q`/`sv.q`) bursts directly into
+//!   uncached EDRAM (`0x4400_0000 | tex_off`), eliminating the 96 KB VRAM snapshot copy,
+//!   intermediate 90 KB linear framebuffer, 160 KB swizzle pass, and D-Cache writebacks
+//! - Mixes the full ~738-sample GBA frame batch into a compact 4 KB stereo output buffer.
 
+use crate::hw_vfpu::memcpy_vfpu;
 use crate::hw_vme::mix_audio_batch;
 use unbound_core::gba::apu::{AUDIO_BATCH_SAMPLES, VmeAudioBatch};
 use unbound_core::gba::ppu::{
-    GBA_HEIGHT, GBA_WIDTH, PSP_TEX_WIDTH, PpuFrameSnapshot, WIDE_TEX_WIDTH, WIDE_WIDTH,
-    render_frame_abgr1555, swizzle_linear_rows_to_psp,
+    GBA_HEIGHT, OAM_SIZE, PRAM_SIZE, PpuScratch, ScanlineRegs, render_direct_with_scratch,
 };
-
-pub const MAX_SWIZZLED_ACTIVE_U16: usize = WIDE_TEX_WIDTH * GBA_HEIGHT; // 512 * 160 = 160 KB
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MeBackend {
@@ -20,27 +21,23 @@ pub enum MeBackend {
     MistInjectedSyscall,
 }
 
-/// Cache-aligned working buffers allocated once in User Partition 2 (zero per-frame heap allocs).
-#[repr(C, align(64))]
-pub struct RenderScratch {
-    pub linear_fb: [u16; WIDE_WIDTH * GBA_HEIGHT],
-    pub swizzled_tex: [u16; MAX_SWIZZLED_ACTIVE_U16],
+/// Compact 4 KB stereo audio mixing scratch allocated once on the heap (zero per-frame allocs).
+#[repr(C, align(16))]
+pub struct AudioMixScratch {
     pub audio_stereo_out: [i16; AUDIO_BATCH_SAMPLES * 2],
-    pub active_tex_stride: usize,
-    pub active_tex_u16_len: usize,
     pub audio_frames_out: usize,
     pub vme_used: bool,
 }
 
 pub struct MediaEnginePipeline {
     pub backend: MeBackend,
-    buf: alloc::boxed::Box<RenderScratch>,
+    buf: alloc::boxed::Box<AudioMixScratch>,
 }
 
 impl MediaEnginePipeline {
     pub fn init(_psp_model: i32, _enable_me: bool) -> Option<Self> {
-        let layout = alloc::alloc::Layout::new::<RenderScratch>();
-        let raw = unsafe { alloc::alloc::alloc_zeroed(layout) as *mut RenderScratch };
+        let layout = alloc::alloc::Layout::new::<AudioMixScratch>();
+        let raw = unsafe { alloc::alloc::alloc_zeroed(layout) as *mut AudioMixScratch };
         if raw.is_null() {
             return None;
         }
@@ -60,43 +57,45 @@ impl MediaEnginePipeline {
         (&self.buf.audio_stereo_out[..frames * 2], used_vme)
     }
 
-    /// Renders `snap` directly (no second 96 KB VRAM copy), swizzles only the active 160 rows
-    /// directly into `swizzled_tex` (80 KB for 240x160, 160 KB for 282x160), and mixes audio.
-    pub fn render_and_mix(
+    /// Renders every scanline inside 1-cycle 16 KB Scratchpad SRAM and streams it directly
+    /// into uncached EDRAM (`edram_uncached_dst`) via VFPU `lv.q`/`sv.q` bursts, then mixes audio.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_direct_to_edram(
         &mut self,
-        snap: &PpuFrameSnapshot,
+        vram: &[u8],
+        pram: &[u8; PRAM_SIZE],
+        oam: &[u8; OAM_SIZE],
+        lines: &[ScanlineRegs; GBA_HEIGHT],
+        wide_mode: bool,
+        ppu_scratch: &mut PpuScratch,
+        edram_uncached_dst: *mut u8,
+        tex_stride: usize,
         audio: &VmeAudioBatch,
         use_vme: bool,
-    ) {
-        let wide = snap.wide_mode != 0;
-        let src_w = if wide { WIDE_WIDTH } else { GBA_WIDTH };
-        let tex_stride = if wide { WIDE_TEX_WIDTH } else { PSP_TEX_WIDTH };
-        let active_len = tex_stride * GBA_HEIGHT;
-
-        render_frame_abgr1555(snap, &mut self.buf.linear_fb[..src_w * GBA_HEIGHT]);
-        swizzle_linear_rows_to_psp(
-            &self.buf.linear_fb[..src_w * GBA_HEIGHT],
-            src_w,
-            GBA_HEIGHT,
-            &mut self.buf.swizzled_tex[..active_len],
-            tex_stride,
+    ) -> (&[i16], bool) {
+        let row_stride_bytes = tex_stride * 2;
+        render_direct_with_scratch(
+            vram,
+            pram,
+            oam,
+            lines,
+            wide_mode,
+            ppu_scratch,
+            |y, row_pixels| {
+                // SAFETY: `edram_uncached_dst` points to a 256 KB EDRAM texture buffer whose
+                // stride is 512 bytes (standard) or 1024 bytes (SmartWide), both 64-byte aligned,
+                // and `row_pixels` begins at offset 0 of 16-byte-aligned `PpuScratch`.
+                unsafe {
+                    let dst = edram_uncached_dst.add(y * row_stride_bytes);
+                    memcpy_vfpu(dst, row_pixels.as_ptr() as *const u8, row_pixels.len() * 2);
+                }
+            },
         );
 
         let allow_vme = cfg!(feature = "kernel-hw") && use_vme;
         let (frames, used_vme) = mix_audio_batch(audio, &mut self.buf.audio_stereo_out, allow_vme);
-        self.buf.active_tex_stride = tex_stride;
-        self.buf.active_tex_u16_len = active_len;
         self.buf.audio_frames_out = frames;
         self.buf.vme_used = used_vme;
-    }
-
-    /// Returns `(swizzled_tex_slice, tex_stride, stereo_pcm_slice, vme_used)`.
-    pub fn output(&self) -> (&[u16], usize, &[i16], bool) {
-        (
-            &self.buf.swizzled_tex[..self.buf.active_tex_u16_len],
-            self.buf.active_tex_stride,
-            &self.buf.audio_stereo_out[..self.buf.audio_frames_out * 2],
-            self.buf.vme_used,
-        )
+        (&self.buf.audio_stereo_out[..frames * 2], used_vme)
     }
 }

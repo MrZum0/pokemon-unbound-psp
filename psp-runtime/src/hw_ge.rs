@@ -1,9 +1,12 @@
-//! Double-Buffered GE Display List Renderer with Swizzled PSM_5551 Textures,
-//! Active-160-Row Partial Upload (80 KB standard / 160 KB SmartWide),
-//! and Exact 10-Byte Non-Indexed 64-Byte Vertical `GU_SPRITES` Blitting.
+//! Double-Buffered 16-bit (`PSM_5551`) GE Display List Renderer with Direct Uncached EDRAM
+//! Scanline Textures (GBAdhoc ADR-0034) and 10-Byte 32-Pixel Vertical `GU_SPRITES` Strips.
+//!
+//! Eliminates intermediate main-RAM framebuffers, CPU texture swizzling, and D-Cache flushes:
+//! the Scratchpad PPU streams each finished scanline straight into uncached EDRAM (`0x4400_0000`)
+//! via VFPU quad-word bursts, and the GE blits directly from that EDRAM texture into 16-bit
+//! `PSM_5551` draw/display buffers (halving EDRAM bandwidth with 100% native GBA color fidelity).
 
 use crate::hw_edram::EdramLayout;
-use crate::hw_vfpu::memcpy_vfpu;
 use core::ffi::c_void;
 use core::ptr;
 use psp::sys::{
@@ -53,7 +56,7 @@ impl GeRenderer {
             sys::sceGuInit();
             sys::sceGuStart(GuContextType::Direct, &raw mut LIST_A.0 as *mut c_void);
             sys::sceGuDrawBuffer(
-                DisplayPixelFormat::Psm8888,
+                DisplayPixelFormat::Psm5551,
                 layout.draw_buf0_off as *mut c_void,
                 BUF_WIDTH as i32,
             );
@@ -85,17 +88,50 @@ impl GeRenderer {
         }
     }
 
+    /// Re-establishes 16-bit `PSM_5551` draw/display buffers after closing the `psp::dprintln!`
+    /// Settings overlay (which switches the display controller to `PSM_8888`).
     pub fn restore_display(&mut self) {
+        let list_ptr = unsafe { &raw mut LIST_A.0 as *mut c_void };
         unsafe {
+            sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
+            sys::sceGuStart(GuContextType::Direct, list_ptr);
+            sys::sceGuDrawBuffer(
+                DisplayPixelFormat::Psm5551,
+                self.layout.draw_buf0_off as *mut c_void,
+                BUF_WIDTH as i32,
+            );
+            sys::sceGuDispBuffer(
+                SCREEN_WIDTH as i32,
+                SCREEN_HEIGHT as i32,
+                self.layout.draw_buf1_off as *mut c_void,
+                BUF_WIDTH as i32,
+            );
+            sys::sceGuClearColor(0xFF00_0000);
+            sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT);
+            sys::sceGuFinish();
+            sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
+            sys::sceDisplayWaitVblankStart();
             sys::sceGuDisplay(true);
         }
     }
 
-    /// Uploads ONLY the active 160 rows of swizzled 16-bit texture (80 KB for 256-wide or
-    /// 160 KB for 512-wide) via VFPU quad-word copy and submits a double-buffered GE list.
-    pub fn present_frame(
+    /// Returns the uncached EDRAM mirror (`0x4400_0000 | tex_off`) for the current back
+    /// texture buffer so the Scratchpad PPU can stream scanlines directly into VRAM with
+    /// zero D-Cache pollution and zero `sceKernelDcacheWritebackRange` calls.
+    #[inline(always)]
+    pub fn back_tex_uncached_ptr(&self) -> *mut u8 {
+        let tex_off = if self.active_tex == 0 {
+            self.layout.tex_buf0_off
+        } else {
+            self.layout.tex_buf1_off
+        };
+        (((self.vram_base as usize) + (tex_off as usize)) | 0x4000_0000) as *mut u8
+    }
+
+    /// Presents the linear 16-bit `PSM_5551` texture already written directly into back EDRAM
+    /// using double-buffered GE command lists and 32-pixel vertical texture-cache-friendly strips.
+    pub fn present_edram_texture(
         &mut self,
-        swizzled_tex: &[u16],
         tex_stride: usize,
         mode: DisplayMode,
         bilinear: bool,
@@ -107,17 +143,6 @@ impl GeRenderer {
             self.layout.tex_buf1_off
         };
         let tex_vram_ptr = unsafe { self.vram_base.add(tex_off as usize) };
-        let tex_byte_len = swizzled_tex.len() * 2;
-
-        // Copy active swizzled rows into EDRAM using VFPU lv.q/sv.q and flush only that range
-        unsafe {
-            memcpy_vfpu(
-                tex_vram_ptr,
-                swizzled_tex.as_ptr() as *const u8,
-                tex_byte_len,
-            );
-            sys::sceKernelDcacheWritebackRange(tex_vram_ptr as *const c_void, tex_byte_len as u32);
-        }
 
         let list_ptr = unsafe {
             if self.active_list == 0 {
@@ -127,11 +152,11 @@ impl GeRenderer {
             }
         };
 
-        let (src_w, dst_x0, dst_y0, dst_w, dst_h) = match mode {
-            DisplayMode::Integer240x160 => (GBA_WIDTH as i16, 120i16, 56i16, 240i16, 160i16),
-            DisplayMode::Aspect408x272 => (GBA_WIDTH as i16, 36i16, 0i16, 408i16, 272i16),
-            DisplayMode::WideFit480x272 => (GBA_WIDTH as i16, 0i16, 0i16, 480i16, 272i16),
-            DisplayMode::SmartWide282x160 => (WIDE_WIDTH as i16, 0i16, 0i16, 480i16, 272i16),
+        let (src_w, dst_x0, dst_y0, dst_w, dst_h, needs_clear) = match mode {
+            DisplayMode::Integer240x160 => (GBA_WIDTH as i16, 120i16, 56i16, 240i16, 160i16, true),
+            DisplayMode::Aspect408x272 => (GBA_WIDTH as i16, 36i16, 0i16, 408i16, 272i16, true),
+            DisplayMode::WideFit480x272 => (GBA_WIDTH as i16, 0i16, 0i16, 480i16, 272i16, false),
+            DisplayMode::SmartWide282x160 => (WIDE_WIDTH as i16, 0i16, 0i16, 480i16, 272i16, false),
         };
 
         let (min_filter, mag_filter) = if bilinear {
@@ -144,11 +169,13 @@ impl GeRenderer {
             sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
 
             sys::sceGuStart(GuContextType::Direct, list_ptr);
-            sys::sceGuClearColor(0xFF00_0000);
-            sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT);
+            if needs_clear {
+                sys::sceGuClearColor(0xFF00_0000);
+                sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT);
+            }
 
-            // Bind swizzled PSM_5551 texture (swizzle = 1; width = 256 standard or 512 SmartWide)
-            sys::sceGuTexMode(TexturePixelFormat::Psm5551, 0, 0, 1);
+            // Bind direct linear PSM_5551 EDRAM texture (swizzle = 0; zero CPU swizzle/flush!)
+            sys::sceGuTexMode(TexturePixelFormat::Psm5551, 0, 0, 0);
             sys::sceGuTexImage(
                 MipmapLevel::None,
                 tex_stride as i32,
@@ -156,6 +183,7 @@ impl GeRenderer {
                 tex_stride as i32,
                 tex_vram_ptr as *const c_void,
             );
+            sys::sceGuTexFlush();
             sys::sceGuTexFunc(TextureEffect::Replace, TextureColorComponent::Rgb);
             sys::sceGuTexFilter(min_filter, mag_filter);
 

@@ -93,12 +93,18 @@ impl Flash1M {
                 self.state = FlashState::Ready;
             }
             FlashState::Ready => {
-                if offset == 0x5555 && val == 0xAA {
+                if val == 0xF0 {
+                    // Single-byte reset command (used by agb_flash error recovery & Sanyo/Macronix)
+                    self.id_mode = false;
+                } else if offset == 0x5555 && val == 0xAA {
                     self.state = FlashState::Cmd1;
                 }
             }
             FlashState::Cmd1 => {
-                if offset == 0x2AAA && val == 0x55 {
+                if val == 0xF0 {
+                    self.id_mode = false;
+                    self.state = FlashState::Ready;
+                } else if offset == 0x2AAA && val == 0x55 {
                     self.state = FlashState::Cmd2;
                 } else {
                     self.state = FlashState::Ready;
@@ -195,5 +201,16 @@ mod tests {
         flash.write(0x2AAA, 0x55);
         flash.write(0x1000, 0x30);
         assert_eq!(flash.read(0x1234), 0xFF);
+    }
+
+    #[test]
+    fn single_byte_f0_exits_id_mode_and_resets_state() {
+        let mut flash = Flash1M::new();
+        cmd(&mut flash, 0x90);
+        // Enter ID mode returns manufacturer/device ID (not 0xFF)
+        assert_ne!(flash.read(0x0000), 0xFF);
+        // Single-byte 0xF0 reset used by agb_flash error recovery & Sanyo/Macronix chips
+        flash.write(0x5555, 0xF0);
+        assert_eq!(flash.read(0x0000), 0xFF);
     }
 }

@@ -51,7 +51,7 @@ impl GbaSystem {
         bus.reset();
         let mut cpu = Arm7Tdmi::new();
         cpu.reset_skip_bios();
-        let mut dynarec = MipsDynarec::new(128 * 1024);
+        let mut dynarec = MipsDynarec::new(512 * 1024);
         dynarec.seed_hints(hints);
         Self {
             cpu,
@@ -118,7 +118,8 @@ impl GbaSystem {
             self.bus.apu.step_cycles(chunk);
             rem -= chunk;
             advanced += chunk;
-            if self.bus.pending_irq() {
+            if (self.bus.ie & self.bus.irq_flags) != 0 {
+                self.bus.halted = false;
                 break;
             }
         }
@@ -136,63 +137,73 @@ impl GbaSystem {
                     self.bus.apu.step_cycles(pending_sync);
                     pending_sync = 0;
                 }
+                if (self.bus.ie & self.bus.irq_flags) != 0 {
+                    self.bus.halted = false;
+                    if self.bus.pending_irq() {
+                        self.cpu.trigger_irq(&mut self.bus);
+                    }
+                    continue;
+                } else {
+                    let rem = target_cycles - ran;
+                    let adv = self.advance_halted_cycles(rem);
+                    ran = ran.saturating_add(adv);
+                    if !self.bus.halted {
+                        if self.bus.pending_irq() {
+                            self.cpu.trigger_irq(&mut self.bus);
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+
+            if self.cpu.poll_intr_wait(&mut self.bus) {
+                if pending_sync > 0 {
+                    self.bus.step_timers(pending_sync);
+                    self.bus.apu.step_cycles(pending_sync);
+                    pending_sync = 0;
+                }
+                let rem = target_cycles - ran;
+                let adv = self.advance_halted_cycles(rem);
+                ran = ran.saturating_add(adv);
                 if self.bus.pending_irq() {
                     self.cpu.trigger_irq(&mut self.bus);
-                } else {
-                    let rem = target_cycles - ran;
-                    let adv = self.advance_halted_cycles(rem);
-                    ran = ran.saturating_add(adv);
-                    if self.bus.pending_irq() {
-                        self.cpu.trigger_irq(&mut self.bus);
-                        continue;
-                    }
-                    break;
+                    continue;
                 }
+                break;
             }
 
-            if self.bus.intr_wait_mask != 0 && (self.cpu.ctx.cpsr & 0x1F) != arm7tdmi::MODE_IRQ {
-                let bios_if = self.bus.read16(0x0300_7FF8);
-                if (bios_if & self.bus.intr_wait_mask) != 0 {
-                    self.bus
-                        .write16(0x0300_7FF8, bios_if & !self.bus.intr_wait_mask);
-                    self.bus.intr_wait_mask = 0;
-                    self.bus.halted = false;
-                } else {
-                    if pending_sync > 0 {
-                        self.bus.step_timers(pending_sync);
-                        self.bus.apu.step_cycles(pending_sync);
-                        pending_sync = 0;
-                    }
-                    self.bus.halted = true;
-                    let rem = target_cycles - ran;
-                    let adv = self.advance_halted_cycles(rem);
-                    ran = ran.saturating_add(adv);
-                    if self.bus.pending_irq() {
-                        self.cpu.trigger_irq(&mut self.bus);
-                        continue;
-                    }
-                    break;
-                }
-            }
-
-            // O(1) direct-mapped native MIPS Allegrex JIT fast path for ROM Thumb ALU blocks
+            // O(1) direct-mapped native MIPS Allegrex JIT fast path across full 32 MB ROM (0x08..0x09)
             #[cfg(target_os = "psp")]
             if self.dynarec_enabled
                 && self.cpu.is_thumb()
                 && !self.bus.pending_irq()
-                && (self.cpu.ctx.r[15] >> 24) == 0x08
+                && matches!(self.cpu.ctx.r[15] >> 24, 0x08 | 0x09)
             {
                 let pc = self.cpu.ctx.r[15] & !1;
                 let block_opt = if let Some(b) = self.dynarec.lookup(pc) {
                     Some(b)
                 } else if !self.dynarec.is_rejected(pc) {
-                    let mut preview = [0u16; 12];
+                    let mut preview = [0u16; 24];
                     for (i, slot) in preview.iter_mut().enumerate() {
                         *slot = self.bus.fetch16(pc.wrapping_add((i as u32) * 2));
                     }
-                    let compiled = self.dynarec.compile_thumb_block(pc, &preview);
-                    if let (Some(blk), Some(sync_fn)) = (compiled, flush_icache) {
-                        sync_fn(self.dynarec.block_ptr(&blk), blk.word_len * 4);
+                    let bus_ref = &mut self.bus;
+                    let compiled =
+                        self.dynarec
+                            .compile_thumb_block_with_pool(pc, &preview, |addr| {
+                                bus_ref.fetch32(addr)
+                            });
+                    if let Some(sync_fn) = flush_icache {
+                        if self.dynarec.cache_flushed_since_sync {
+                            self.dynarec.cache_flushed_since_sync = false;
+                            sync_fn(
+                                self.dynarec.code_buf_ptr(),
+                                self.dynarec.code_buf_capacity_bytes(),
+                            );
+                        } else if let Some(blk) = compiled {
+                            sync_fn(self.dynarec.block_ptr(&blk), blk.word_len * 4);
+                        }
                     }
                     compiled
                 } else {
@@ -200,16 +211,24 @@ impl GbaSystem {
                 };
 
                 if let Some(blk) = block_opt {
-                    let step_c =
-                        unsafe { self.dynarec.execute_native_psp(&blk, &mut self.cpu.ctx) };
-                    ran = ran.saturating_add(step_c);
-                    pending_sync = pending_sync.saturating_add(step_c);
-                    if pending_sync >= 64 {
-                        self.bus.step_timers(pending_sync);
-                        self.bus.apu.step_cycles(pending_sync);
-                        pending_sync = 0;
+                    let budget = (target_cycles - ran).clamp(1, 256) as i32;
+                    let mem = self.bus.jit_mem_map();
+                    let step_c = unsafe {
+                        self.dynarec
+                            .execute_native_psp(&blk, &mut self.cpu.ctx, &mem, budget)
+                    };
+                    if step_c > 0 {
+                        ran = ran.saturating_add(step_c);
+                        pending_sync = pending_sync.saturating_add(step_c);
+                        if pending_sync >= 192 {
+                            self.bus.step_timers(pending_sync);
+                            self.bus.apu.step_cycles(pending_sync);
+                            pending_sync = 0;
+                        }
+                        continue;
                     }
-                    continue;
+                    // step_c == 0 means the first instruction bailed on I/O/VRAM/Flash:
+                    // fall through cleanly to execute that single instruction in the interpreter!
                 }
             }
 
@@ -217,7 +236,7 @@ impl GbaSystem {
             let step_c = self.cpu.step(&mut self.bus);
             ran = ran.saturating_add(step_c);
             pending_sync = pending_sync.saturating_add(step_c);
-            if pending_sync >= 64 {
+            if pending_sync >= 192 {
                 self.bus.step_timers(pending_sync);
                 self.bus.apu.step_cycles(pending_sync);
                 pending_sync = 0;
@@ -230,11 +249,12 @@ impl GbaSystem {
         }
     }
 
-    /// Runs one complete GBA frame (228 scanlines) with an optional PSP I-Cache sync hook
-    /// and captures a cache-aligned `PpuFrameSnapshot` ready for the Media Engine.
-    pub fn step_frame_into_snapshot_with_sync(
+    /// Runs one complete GBA frame (228 scanlines) capturing ONLY the per-scanline LCD
+    /// registers (skipping the 96 KB VRAM snapshot copy for direct single-core Scratchpad
+    /// rendering straight into PSP uncached EDRAM).
+    pub fn step_frame_into_lines(
         &mut self,
-        snap: &mut PpuFrameSnapshot,
+        lines: &mut [ppu::ScanlineRegs; GBA_HEIGHT],
         flush_icache: Option<fn(*const u32, usize)>,
     ) {
         for line in 0..TOTAL_SCANLINES {
@@ -263,7 +283,7 @@ impl GbaSystem {
             self.run_cycles(CYCLES_VISIBLE, flush_icache);
 
             if (line as usize) < GBA_HEIGHT {
-                snap.lines[line as usize] = self.bus.lcd;
+                lines[line as usize] = self.bus.lcd;
             }
 
             self.bus.dispstat |= 0x0002;
@@ -277,8 +297,18 @@ impl GbaSystem {
             self.run_cycles(CYCLES_HBLANK, flush_icache);
         }
 
-        self.bus.sync_snapshot_memory(snap);
         self.frame_count += 1;
+    }
+
+    /// Runs one complete GBA frame (228 scanlines) with an optional PSP I-Cache sync hook
+    /// and captures a cache-aligned `PpuFrameSnapshot` ready for the Media Engine.
+    pub fn step_frame_into_snapshot_with_sync(
+        &mut self,
+        snap: &mut PpuFrameSnapshot,
+        flush_icache: Option<fn(*const u32, usize)>,
+    ) {
+        self.step_frame_into_lines(&mut snap.lines, flush_icache);
+        self.bus.sync_snapshot_memory(snap);
     }
 
     /// Runs one complete GBA frame (228 scanlines) and captures a cache-aligned

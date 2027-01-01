@@ -202,6 +202,17 @@ impl RomBacking {
     }
 }
 
+/// Direct raw-pointer table handed to native MIPS Allegrex JIT blocks so loads/stores
+/// into ROM, EWRAM, and IWRAM execute in 5-7 inline MIPS instructions with zero Rust calls.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct JitMemMap {
+    pub rom_ptr: *const u8,
+    pub rom_len: u32,
+    pub ewram_ptr: *mut u8,
+    pub iwram_ptr: *mut u8,
+}
+
 #[derive(Clone, Copy, Default)]
 struct DmaChannel {
     sad: u32,
@@ -243,8 +254,16 @@ pub struct GbaBus {
     pub ime: u16,
     pub halted: bool,
     pub intr_wait_mask: u16,
+    pub intr_wait_pc: u32,
+    pub intr_wait_sp: u32,
+    pub intr_wait_mode: u32,
+    pub intr_wait_saved_i: bool,
     pub waitcnt: u16,
     pub postflg: u8,
+    siodata32: u32,
+    siocnt: u16,
+    siodata8: u16,
+    rcnt: u16,
     bg2x_latch: i32,
     bg2y_latch: i32,
     bg3x_latch: i32,
@@ -278,8 +297,16 @@ impl GbaBus {
             ime: 0,
             halted: false,
             intr_wait_mask: 0,
+            intr_wait_pc: 0,
+            intr_wait_sp: 0,
+            intr_wait_mode: 0,
+            intr_wait_saved_i: false,
             waitcnt: 0,
             postflg: 1,
+            siodata32: 0,
+            siocnt: 0,
+            siodata8: 0,
+            rcnt: 0x8000,
             bg2x_latch: 0,
             bg2y_latch: 0,
             bg3x_latch: 0,
@@ -288,6 +315,43 @@ impl GbaBus {
             timers: [TimerChannel::default(); 4],
             active_timers: 0,
         }
+    }
+
+    /// Returns a C-ABI memory pointer map for the MIPS Allegrex JIT.
+    #[inline(always)]
+    pub fn jit_mem_map(&mut self) -> JitMemMap {
+        let (rom_ptr, rom_len) = match &self.rom {
+            RomBacking::InMemory(v) if v.len() >= 4 => (v.as_ptr(), v.len() as u32),
+            _ => (core::ptr::null(), 0),
+        };
+        JitMemMap {
+            rom_ptr,
+            rom_len,
+            ewram_ptr: self.ewram.as_mut_ptr(),
+            iwram_ptr: self.iwram.as_mut_ptr(),
+        }
+    }
+
+    pub fn reset_sio_regs(&mut self) {
+        self.siodata32 = 0;
+        self.siocnt = 0;
+        self.siodata8 = 0;
+        self.rcnt = 0x8000;
+    }
+
+    pub fn reset_sound_regs(&mut self) {
+        self.apu = GbaApu::new();
+    }
+
+    pub fn reset_other_io_regs(&mut self) {
+        self.lcd = ScanlineRegs::default();
+        self.dispstat = 0;
+        self.ie = 0;
+        self.irq_flags = 0;
+        self.ime = 0;
+        self.dma = [DmaChannel::default(); 4];
+        self.timers = [TimerChannel::default(); 4];
+        self.active_timers = 0;
     }
 
     pub fn reset(&mut self) {
@@ -306,6 +370,10 @@ impl GbaBus {
         self.ime = 0;
         self.halted = false;
         self.intr_wait_mask = 0;
+        self.intr_wait_pc = 0;
+        self.intr_wait_sp = 0;
+        self.intr_wait_mode = 0;
+        self.intr_wait_saved_i = false;
         self.dma = [DmaChannel::default(); 4];
         self.timers = [TimerChannel::default(); 4];
         self.active_timers = 0;
@@ -508,16 +576,41 @@ impl GbaBus {
                 self.iwram_generation = self.iwram_generation.wrapping_add(1);
             }
             0x04 => {
-                if (addr & 0xFFFF) == 0x0301 {
-                    self.halted = true;
-                    return;
-                }
-                if (addr & 0xFFFF) == 0x0300 {
-                    self.postflg = val;
-                    return;
+                let reg = addr & 0xFFFF;
+                match reg {
+                    0x0301 => {
+                        if (self.ie & self.irq_flags) == 0 {
+                            self.halted = true;
+                        }
+                        return;
+                    }
+                    0x0300 => {
+                        self.postflg = val;
+                        return;
+                    }
+                    // Write-1-to-clear REG_IF must only clear the addressed byte!
+                    0x0202 => {
+                        self.irq_flags &= !(val as u16);
+                        return;
+                    }
+                    0x0203 => {
+                        self.irq_flags &= !((val as u16) << 8);
+                        return;
+                    }
+                    // Byte writes to SOUNDCNT_H must not accidentally re-trigger FIFO resets
+                    0x0082 => {
+                        self.apu.soundcnt_h = (self.apu.soundcnt_h & 0xFF00) | (val as u16);
+                        return;
+                    }
+                    0x0083 => {
+                        let next = (self.apu.soundcnt_h & 0x00FF) | ((val as u16) << 8);
+                        self.write_io16(0x0082, next);
+                        return;
+                    }
+                    _ => {}
                 }
                 let a = addr & !1;
-                let cur = self.read_io16(a);
+                let cur = self.peek_io16_for_byte_write(a);
                 let next = if (addr & 1) == 0 {
                     (cur & 0xFF00) | (val as u16)
                 } else {
@@ -532,8 +625,14 @@ impl GbaBus {
                 self.pram[i + 1] = val;
             }
             0x06 => {
+                // GBA mirrors 8-bit writes to BG VRAM (up to 0x10000 in tile modes, 0x14000 in bitmap modes)
                 let i = Self::vram_index(addr) & !1;
-                if i < 0x10000 {
+                let limit = if (self.lcd.dispcnt & 7) >= 3 {
+                    0x14000
+                } else {
+                    0x10000
+                };
+                if i < limit {
                     self.vram[i] = val;
                     self.vram[i + 1] = val;
                     self.mark_vram_dirty(i);
@@ -663,6 +762,53 @@ impl GbaBus {
         }
     }
 
+    /// Internal full register shadow read used ONLY for 8-bit read-modify-write so byte
+    /// writes to write-only GBA I/O registers (`WIN0H`, `BGxHOFS`, `BLDY`, etc.) never clobber
+    /// the sibling byte.
+    fn peek_io16_for_byte_write(&self, addr: u32) -> u16 {
+        match addr & 0xFFFF {
+            0x0010 => self.lcd.bghofs[0],
+            0x0012 => self.lcd.bgvofs[0],
+            0x0014 => self.lcd.bghofs[1],
+            0x0016 => self.lcd.bgvofs[1],
+            0x0018 => self.lcd.bghofs[2],
+            0x001A => self.lcd.bgvofs[2],
+            0x001C => self.lcd.bghofs[3],
+            0x001E => self.lcd.bgvofs[3],
+            0x0020 => self.lcd.bg2pa as u16,
+            0x0022 => self.lcd.bg2pb as u16,
+            0x0024 => self.lcd.bg2pc as u16,
+            0x0026 => self.lcd.bg2pd as u16,
+            0x0028 => self.bg2x_latch as u16,
+            0x002A => ((self.bg2x_latch as u32) >> 16) as u16,
+            0x002C => self.bg2y_latch as u16,
+            0x002E => ((self.bg2y_latch as u32) >> 16) as u16,
+            0x0030 => self.lcd.bg3pa as u16,
+            0x0032 => self.lcd.bg3pb as u16,
+            0x0034 => self.lcd.bg3pc as u16,
+            0x0036 => self.lcd.bg3pd as u16,
+            0x0038 => self.bg3x_latch as u16,
+            0x003A => ((self.bg3x_latch as u32) >> 16) as u16,
+            0x003C => self.bg3y_latch as u16,
+            0x003E => ((self.bg3y_latch as u32) >> 16) as u16,
+            0x0040 => self.lcd.win0h,
+            0x0042 => self.lcd.win1h,
+            0x0044 => self.lcd.win0v,
+            0x0046 => self.lcd.win1v,
+            0x004C => self.lcd.mosaic,
+            0x0054 => self.lcd.bldy,
+            0x00B8 => self.dma[0].cnt_l,
+            0x00C4 => self.dma[1].cnt_l,
+            0x00D0 => self.dma[2].cnt_l,
+            0x00DC => self.dma[3].cnt_l,
+            0x0100 => self.timers[0].reload,
+            0x0104 => self.timers[1].reload,
+            0x0108 => self.timers[2].reload,
+            0x010C => self.timers[3].reload,
+            _ => self.read_io16(addr),
+        }
+    }
+
     fn read_io16(&self, addr: u32) -> u16 {
         match addr & 0xFFFF {
             0x0000 => self.lcd.dispcnt,
@@ -691,8 +837,13 @@ impl GbaBus {
             0x010A => self.timers[2].ctrl,
             0x010C => self.timers[3].counter,
             0x010E => self.timers[3].ctrl,
+            0x0120 => self.siodata32 as u16,
+            0x0122 => (self.siodata32 >> 16) as u16,
+            0x0128 => self.siocnt,
+            0x012A => self.siodata8,
             0x0130 => self.keyinput,
             0x0132 => self.keycnt,
+            0x0134 => self.rcnt,
             0x0200 => self.ie,
             0x0202 => self.irq_flags,
             0x0204 => self.waitcnt,
@@ -744,6 +895,24 @@ impl GbaBus {
             0x0032 => self.lcd.bg3pb = val as i16,
             0x0034 => self.lcd.bg3pc = val as i16,
             0x0036 => self.lcd.bg3pd = val as i16,
+            0x0038 => {
+                self.bg3x_latch = (self.bg3x_latch & !0xFFFF) | (val as i32);
+                self.lcd.bg3x = self.bg3x_latch;
+            }
+            0x003A => {
+                let raw = ((val as u32) << 16) | ((self.bg3x_latch as u32) & 0xFFFF);
+                self.bg3x_latch = ((raw << 4) as i32) >> 4;
+                self.lcd.bg3x = self.bg3x_latch;
+            }
+            0x003C => {
+                self.bg3y_latch = (self.bg3y_latch & !0xFFFF) | (val as i32);
+                self.lcd.bg3y = self.bg3y_latch;
+            }
+            0x003E => {
+                let raw = ((val as u32) << 16) | ((self.bg3y_latch as u32) & 0xFFFF);
+                self.bg3y_latch = ((raw << 4) as i32) >> 4;
+                self.lcd.bg3y = self.bg3y_latch;
+            }
             0x0040 => self.lcd.win0h = val,
             0x0042 => self.lcd.win1h = val,
             0x0044 => self.lcd.win0v = val,
@@ -769,12 +938,44 @@ impl GbaBus {
                 }
             }
             0x0084 => self.apu.soundcnt_x = (self.apu.soundcnt_x & 0x000F) | (val & 0x0080),
+            0x00B0 => self.dma[0].sad = (self.dma[0].sad & 0xFFFF_0000) | (val as u32),
+            0x00B2 => {
+                self.dma[0].sad = ((self.dma[0].sad & 0xFFFF) | ((val as u32) << 16)) & 0x07FF_FFFF
+            }
+            0x00B4 => self.dma[0].dad = (self.dma[0].dad & 0xFFFF_0000) | (val as u32),
+            0x00B6 => {
+                self.dma[0].dad = ((self.dma[0].dad & 0xFFFF) | ((val as u32) << 16)) & 0x07FF_FFFF
+            }
             0x00B8 => self.dma[0].cnt_l = val,
             0x00BA => self.write_dma_cnt_h(0, val),
+            0x00BC => self.dma[1].sad = (self.dma[1].sad & 0xFFFF_0000) | (val as u32),
+            0x00BE => {
+                self.dma[1].sad = ((self.dma[1].sad & 0xFFFF) | ((val as u32) << 16)) & 0x0FFF_FFFF
+            }
+            0x00C0 => self.dma[1].dad = (self.dma[1].dad & 0xFFFF_0000) | (val as u32),
+            0x00C2 => {
+                self.dma[1].dad = ((self.dma[1].dad & 0xFFFF) | ((val as u32) << 16)) & 0x07FF_FFFF
+            }
             0x00C4 => self.dma[1].cnt_l = val,
             0x00C6 => self.write_dma_cnt_h(1, val),
+            0x00C8 => self.dma[2].sad = (self.dma[2].sad & 0xFFFF_0000) | (val as u32),
+            0x00CA => {
+                self.dma[2].sad = ((self.dma[2].sad & 0xFFFF) | ((val as u32) << 16)) & 0x0FFF_FFFF
+            }
+            0x00CC => self.dma[2].dad = (self.dma[2].dad & 0xFFFF_0000) | (val as u32),
+            0x00CE => {
+                self.dma[2].dad = ((self.dma[2].dad & 0xFFFF) | ((val as u32) << 16)) & 0x07FF_FFFF
+            }
             0x00D0 => self.dma[2].cnt_l = val,
             0x00D2 => self.write_dma_cnt_h(2, val),
+            0x00D4 => self.dma[3].sad = (self.dma[3].sad & 0xFFFF_0000) | (val as u32),
+            0x00D6 => {
+                self.dma[3].sad = ((self.dma[3].sad & 0xFFFF) | ((val as u32) << 16)) & 0x0FFF_FFFF
+            }
+            0x00D8 => self.dma[3].dad = (self.dma[3].dad & 0xFFFF_0000) | (val as u32),
+            0x00DA => {
+                self.dma[3].dad = ((self.dma[3].dad & 0xFFFF) | ((val as u32) << 16)) & 0x0FFF_FFFF
+            }
             0x00DC => self.dma[3].cnt_l = val,
             0x00DE => self.write_dma_cnt_h(3, val),
             0x0100 => self.timers[0].reload = val,
@@ -785,14 +986,25 @@ impl GbaBus {
             0x010A => self.write_timer_ctrl(2, val),
             0x010C => self.timers[3].reload = val,
             0x010E => self.write_timer_ctrl(3, val),
+            0x0120 => self.siodata32 = (self.siodata32 & 0xFFFF_0000) | (val as u32),
+            0x0122 => self.siodata32 = (self.siodata32 & 0xFFFF) | ((val as u32) << 16),
+            0x0128 => {
+                // Auto-clear Start/Busy bit 7 when no link cable is connected
+                self.siocnt = val & !0x0080;
+                if (val & 0x4080) == 0x4080 {
+                    self.raise_irq(1 << 7); // IRQ_SERIAL
+                }
+            }
+            0x012A => self.siodata8 = val,
             0x0132 => self.keycnt = val,
+            0x0134 => self.rcnt = val,
             0x0200 => self.ie = val,
             0x0202 => self.irq_flags &= !val, // write-1-to-clear
             0x0204 => self.waitcnt = val,
             0x0208 => self.ime = val & 1,
             0x0300 => {
                 self.postflg = val as u8;
-                if (val >> 8) != 0 {
+                if (val >> 8) != 0 && (self.ie & self.irq_flags) == 0 {
                     self.halted = true;
                 }
             }
@@ -1104,5 +1316,28 @@ mod tests {
         // Step 768 cycles = 3 exact overflows -> must pop 0x10, 0x20, then 0x30!
         bus.step_timers(768);
         assert_eq!(bus.apu.latched_a_sample(), 0x30);
+    }
+
+    #[test]
+    fn byte_writes_to_write_only_io_and_reg_if_do_not_clobber_sibling_byte() {
+        let mut bus = GbaBus::new(RomBacking::InMemory(vec![0u8; 0x100]));
+
+        // Writing WIN0H via two STRB writes must preserve both bytes
+        bus.write8(0x0400_0040, 0xF0);
+        bus.write8(0x0400_0041, 0x10);
+        assert_eq!(bus.lcd.win0h, 0x10F0);
+
+        // Acknowledging VBlank via STRB to REG_IF low byte must NOT clear DMA3 in high byte
+        bus.irq_flags = IRQ_VBLANK | (IRQ_DMA0 << 3);
+        bus.write8(0x0400_0202, IRQ_VBLANK as u8);
+        assert_eq!(bus.irq_flags, IRQ_DMA0 << 3);
+
+        // 16-bit writes to DMA3SAD / BG3X must work properly
+        bus.write16(0x0400_00D4, 0x1234);
+        bus.write16(0x0400_00D6, 0x0801);
+        assert_eq!(bus.dma[3].sad, 0x0801_1234);
+        bus.write16(0x0400_0038, 0x0100);
+        bus.write16(0x0400_003A, 0x0002);
+        assert_eq!(bus.lcd.bg3x, 0x0002_0100);
     }
 }
