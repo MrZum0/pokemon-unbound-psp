@@ -176,8 +176,12 @@ fn psp_main() {
     let audio_ch = AudioChannel::reserve(AUDIO_BATCH_SAMPLES as i32, AudioFormat::Stereo).ok();
 
     // 5. Boot GBA hardware core + MIPS Allegrex JIT + Flash1M save slot + PSP RTC
+    let keypad_tiles_offset = pak.header.keypad_tiles_offset;
     let mut gba = GbaSystem::new(pak.rom, &pak.hints);
     gba.dynarec_enabled = cfg.use_mips_dynarec;
+    if cfg.psp_button_prompts {
+        gba.sync_psp_keypad_icons(keypad_tiles_offset, cfg.swap_ab);
+    }
     if let Some(save_data) = load_save_slot(cfg.active_save_slot) {
         gba.load_save(&save_data);
     }
@@ -215,7 +219,12 @@ fn psp_main() {
                 match menu_cursor {
                     0 => cfg.display_mode = cycle_display_mode(cfg.display_mode),
                     1 => cfg.bilinear_filter = !cfg.bilinear_filter,
-                    2 => cfg.swap_ab = !cfg.swap_ab,
+                    2 => {
+                        cfg.swap_ab = !cfg.swap_ab;
+                        if cfg.psp_button_prompts {
+                            gba.sync_psp_keypad_icons(keypad_tiles_offset, cfg.swap_ab);
+                        }
+                    }
                     3 => {
                         cfg.turbo_speed = match cfg.turbo_speed {
                             TurboSpeed::X2 => TurboSpeed::X3,

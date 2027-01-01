@@ -95,6 +95,7 @@ pub struct RuntimeConfig {
     pub unlock_4mb_vram: bool,
     pub use_mips_dynarec: bool,
     pub show_hud: bool,
+    pub psp_button_prompts: bool,
     pub active_save_slot: u8,
 }
 
@@ -111,6 +112,7 @@ impl Default for RuntimeConfig {
             unlock_4mb_vram: true,
             use_mips_dynarec: true,
             show_hud: false,
+            psp_button_prompts: true,
             active_save_slot: 1,
         }
     }
@@ -155,6 +157,9 @@ impl RuntimeConfig {
         if cfg.show_hud {
             flags |= 1 << 6;
         }
+        if cfg.psp_button_prompts {
+            flags |= 1 << 7;
+        }
         out[10..12].copy_from_slice(&flags.to_le_bytes());
         let sum = crc32(&out[0..28]);
         out[28..32].copy_from_slice(&sum.to_le_bytes());
@@ -186,6 +191,7 @@ impl RuntimeConfig {
                 unlock_4mb_vram: (flags & (1 << 4)) != 0,
                 use_mips_dynarec: (flags & (1 << 5)) != 0,
                 show_hud: (flags & (1 << 6)) != 0,
+                psp_button_prompts: (flags & (1 << 7)) != 0,
             }
             .sanitized(),
         )
@@ -209,6 +215,7 @@ mod tests {
             unlock_4mb_vram: true,
             use_mips_dynarec: true,
             show_hud: true,
+            psp_button_prompts: true,
             active_save_slot: 3,
         };
         let mut bytes = cfg.to_bytes();

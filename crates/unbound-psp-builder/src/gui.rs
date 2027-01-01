@@ -372,9 +372,11 @@ impl UnboundBuilderApp {
                         self.status_line =
                             format!("Ready! Output written to {}", report.game_folder.display());
                         self.logs.push(format!(
-                            "Done: EBOOT.PBP + UNBOUND.PAK ({:.1} MB ROM, {} dynarec block hints)",
+                            "Done: EBOOT.PBP + UNBOUND.PAK ({:.1} MB ROM, {} dynarec hints, {} PSP icon sheet(s), {} text prompt(s))",
                             report.patched_rom_size as f64 / (1024.0 * 1024.0),
-                            report.block_hint_count
+                            report.block_hint_count,
+                            report.keypad_sheets_patched,
+                            report.text_prompts_patched,
                         ));
                         self.last_report = Some(report);
                     }
@@ -605,6 +607,10 @@ impl eframe::App for UnboundBuilderApp {
                         cols[0].checkbox(
                             &mut self.config.use_mips_dynarec,
                             "MIPS Allegrex JIT Dynarec (16 KB I-Cache safe)",
+                        );
+                        cols[0].checkbox(
+                            &mut self.config.psp_button_prompts,
+                            "Replace GBA A/B button prompts with PSP Cross/Circle icons & text",
                         );
 
                         cols[1].horizontal(|ui| {

@@ -13,6 +13,8 @@ pub const PAK_FLAG_HAS_RTC: u32 = 1 << 0;
 pub const PAK_FLAG_FLASH_1M: u32 = 1 << 1;
 pub const PAK_FLAG_IS_UNBOUND_CFRU: u32 = 1 << 2;
 pub const PAK_FLAG_HAS_BLOCK_HINTS: u32 = 1 << 3;
+pub const PAK_FLAG_PSP_BUTTON_PROMPTS: u32 = 1 << 4;
+pub const KEYPAD_TILES_OFFSET_NONE: u32 = u32::MAX;
 
 pub const HINT_FLAG_THUMB: u32 = 1 << 0;
 pub const HINT_FLAG_ARM: u32 = 1 << 1;
@@ -37,6 +39,7 @@ pub struct PakHeader {
     pub title: [u8; 16],
     pub game_code: [u8; 4],
     pub default_config: RuntimeConfig,
+    pub keypad_tiles_offset: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +62,26 @@ pub fn build_pak(
     game_code: [u8; 4],
     flags: u32,
     default_config: RuntimeConfig,
+    hints: &[BlockHint],
+    rom: &[u8],
+) -> Vec<u8> {
+    build_pak_with_keypad_offset(
+        title,
+        game_code,
+        flags,
+        default_config,
+        KEYPAD_TILES_OFFSET_NONE,
+        hints,
+        rom,
+    )
+}
+
+pub fn build_pak_with_keypad_offset(
+    title: &str,
+    game_code: [u8; 4],
+    flags: u32,
+    default_config: RuntimeConfig,
+    keypad_tiles_offset: u32,
     hints: &[BlockHint],
     rom: &[u8],
 ) -> Vec<u8> {
@@ -90,6 +113,7 @@ pub fn build_pak(
     out[32..48].copy_from_slice(&title_buf);
     out[48..52].copy_from_slice(&game_code);
     out[52..84].copy_from_slice(&cfg_bytes);
+    out[84..88].copy_from_slice(&keypad_tiles_offset.to_le_bytes());
 
     let header_crc = crc32(&out[0..124]);
     out[124..128].copy_from_slice(&header_crc.to_le_bytes());
@@ -145,6 +169,7 @@ pub fn parse_pak_header(bytes: &[u8]) -> Result<PakHeader, PakError> {
     game_code.copy_from_slice(&bytes[48..52]);
     let default_config =
         RuntimeConfig::from_bytes(&bytes[52..84]).ok_or(PakError::InvalidConfig)?;
+    let keypad_tiles_offset = read_u32_le(bytes, 84);
 
     Ok(PakHeader {
         version,
@@ -157,6 +182,7 @@ pub fn parse_pak_header(bytes: &[u8]) -> Result<PakHeader, PakError> {
         title,
         game_code,
         default_config,
+        keypad_tiles_offset,
     })
 }
 

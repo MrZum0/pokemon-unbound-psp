@@ -99,6 +99,9 @@ pub struct BuildArgs {
     /// Disable 4MB EDRAM unlock in default config
     #[arg(long, default_value_t = false)]
     pub no_4mb_vram: bool,
+    /// Keep original GBA A/B button prompts instead of replacing with PSP Cross/Circle icons & text
+    #[arg(long, default_value_t = false)]
+    pub no_psp_prompts: bool,
     /// Internal testing flag: pack with a test DATA.PSP stub
     #[arg(long, hide = true, default_value_t = false)]
     pub test_stub_runtime: bool,
@@ -158,6 +161,7 @@ pub fn build_request_from_args(args: &BuildArgs) -> Result<BuildRequest> {
         unlock_4mb_vram: !args.no_4mb_vram,
         use_mips_dynarec: true,
         show_hud: false,
+        psp_button_prompts: !args.no_psp_prompts,
         active_save_slot: 1,
     };
 
@@ -194,6 +198,10 @@ pub fn run_cli_command(cmd: Command) -> Result<()> {
                 report.patched_rom_size, report.patched_rom_crc32
             );
             println!("  Block Hints : {}", report.block_hint_count);
+            println!(
+                "  PSP Prompts : {} icon sheet(s), {} text prompt(s)",
+                report.keypad_sheets_patched, report.text_prompts_patched
+            );
             Ok(())
         }
         Command::Inspect(args) => {

@@ -12,10 +12,11 @@ use std::process::Command;
 use thiserror::Error;
 use unbound_core::config::RuntimeConfig;
 use unbound_core::pak::{
-    PAK_FLAG_FLASH_1M, PAK_FLAG_HAS_BLOCK_HINTS, PAK_FLAG_HAS_RTC, PAK_FLAG_IS_UNBOUND_CFRU,
-    build_pak,
+    KEYPAD_TILES_OFFSET_NONE, PAK_FLAG_FLASH_1M, PAK_FLAG_HAS_BLOCK_HINTS, PAK_FLAG_HAS_RTC,
+    PAK_FLAG_IS_UNBOUND_CFRU, PAK_FLAG_PSP_BUTTON_PROMPTS, build_pak_with_keypad_offset,
 };
 use unbound_patcher::analyzer::analyze_rom_blocks;
+use unbound_patcher::psp_prompts::patch_rom_psp_button_prompts;
 use unbound_patcher::rom::{RomKind, extract_ups_from_zip, inspect_gba_rom};
 use unbound_patcher::ups::apply_ups;
 
@@ -80,6 +81,8 @@ pub struct BuildReport {
     pub patched_rom_size: usize,
     pub patched_rom_crc32: u32,
     pub block_hint_count: usize,
+    pub keypad_sheets_patched: usize,
+    pub text_prompts_patched: usize,
     pub used_real_runtime: bool,
 }
 
@@ -130,10 +133,10 @@ pub fn detect_psp_drives() -> Vec<PspDrive> {
         for base in bases {
             if let Ok(entries) = std::fs::read_dir(base) {
                 for entry in entries.flatten() {
-                    if let Some(drive) = check_candidate_psp_root(entry.path()) {
-                        if !found.iter().any(|d| d.root == drive.root) {
-                            found.push(drive);
-                        }
+                    if let Some(drive) = check_candidate_psp_root(entry.path())
+                        && !found.iter().any(|d| d.root == drive.root)
+                    {
+                        found.push(drive);
                     }
                 }
             }
@@ -231,7 +234,7 @@ where
     let input_rom = std::fs::read(&req.firered_rom_path)?;
     let input_info = inspect_gba_rom(&input_rom)?;
 
-    let patched_rom = match &req.patch_source {
+    let mut patched_rom = match &req.patch_source {
         PatchSource::AlreadyPatchedUnboundRom => {
             on_progress(0.25, "Using pre-patched Pokemon Unbound GBA ROM...");
             input_rom
@@ -281,8 +284,33 @@ where
     on_progress(0.38, "Inspecting patched Pokemon Unbound ROM...");
     let patched_info = inspect_gba_rom(&patched_rom)?;
 
+    let mut keypad_sheets_patched = 0usize;
+    let mut text_prompts_patched = 0usize;
+    let mut keypad_tiles_offset = KEYPAD_TILES_OFFSET_NONE;
+
+    if req.runtime_config.psp_button_prompts {
+        on_progress(
+            0.42,
+            "Replacing GBA A/B button icons and text prompts with PSP Cross/Circle prompts...",
+        );
+        let prompt_report =
+            patch_rom_psp_button_prompts(&mut patched_rom, req.runtime_config.swap_ab);
+        keypad_sheets_patched = prompt_report.keypad_sheets_patched;
+        text_prompts_patched = prompt_report.text_prompts_patched;
+        keypad_tiles_offset = prompt_report
+            .first_keypad_sheet_offset
+            .unwrap_or(KEYPAD_TILES_OFFSET_NONE);
+        on_progress(
+            0.44,
+            &format!(
+                "Patched {} keypad icon sheet(s) & {} in-game text prompt(s) for PSP buttons",
+                keypad_sheets_patched, text_prompts_patched
+            ),
+        );
+    }
+
     on_progress(
-        0.45,
+        0.46,
         "Running static ARM/Thumb block analysis for PSP MIPS dynarec hints...",
     );
     let hints = analyze_rom_blocks(&patched_rom, 4096);
@@ -294,13 +322,17 @@ where
     if !hints.is_empty() {
         pak_flags |= PAK_FLAG_HAS_BLOCK_HINTS;
     }
+    if req.runtime_config.psp_button_prompts {
+        pak_flags |= PAK_FLAG_PSP_BUTTON_PROMPTS;
+    }
 
     on_progress(0.52, "Building 64-byte cache-aligned UNBOUND.PAK...");
-    let pak_bytes = build_pak(
+    let pak_bytes = build_pak_with_keypad_offset(
         "POKEMON UNBOUND",
         patched_info.game_code,
         pak_flags,
         req.runtime_config,
+        keypad_tiles_offset,
         &hints,
         &patched_rom,
     );
@@ -368,8 +400,10 @@ where
         eboot_path,
         pak_path,
         patched_rom_size: patched_rom.len(),
-        patched_rom_crc32: patched_info.crc32,
+        patched_rom_crc32: crc32fast::hash(&patched_rom),
         block_hint_count: hints.len(),
+        keypad_sheets_patched,
+        text_prompts_patched,
         used_real_runtime,
     })
 }
@@ -446,6 +480,18 @@ mod tests {
         target[0x1000..0x100C].copy_from_slice(b"FLASH1M_V103");
         target[0x1100..0x110F].copy_from_slice(b"Pokemon Unbound");
         target[0x200..0x202].copy_from_slice(&0xB510u16.to_le_bytes());
+        // Include FireRed gKeypadIconTiles and a Gen 3 "A Button" prompt to test PSP prompt patching
+        let k_off = 0x2000;
+        target[k_off..k_off + 32].copy_from_slice(&unbound_core::psp_glyphs::GBA_TILE_A_TOP);
+        target[k_off + 32..k_off + 64].copy_from_slice(&unbound_core::psp_glyphs::GBA_TILE_B_TOP);
+        target[k_off + 64..k_off + 96].copy_from_slice(&unbound_core::psp_glyphs::GBA_TILE_L_TOP);
+        target[k_off + 512..k_off + 544].copy_from_slice(&unbound_core::psp_glyphs::GBA_TILE_A_BOT);
+        target[k_off + 544..k_off + 576].copy_from_slice(&unbound_core::psp_glyphs::GBA_TILE_B_BOT);
+        target[k_off + 576..k_off + 608].copy_from_slice(&unbound_core::psp_glyphs::GBA_TILE_L_BOT);
+        let msg = unbound_patcher::psp_prompts::encode_gen3_ascii("Press the A Button.");
+        target[0x3000] = 0xFF;
+        target[0x3001..0x3001 + msg.len()].copy_from_slice(&msg);
+        target[0x3001 + msg.len()] = 0xFF;
 
         let ups_bytes = create_ups(&base, &target);
         let rom_path = tmp.join("firered.gba");
@@ -480,6 +526,8 @@ mod tests {
         assert!(report.game_folder.join("settings.bin").exists());
         assert_eq!(report.patched_rom_size, 0x8000);
         assert!(report.block_hint_count >= 2);
+        assert_eq!(report.keypad_sheets_patched, 1);
+        assert!(report.text_prompts_patched >= 1);
         assert!(!logs.is_empty());
 
         let eboot_bytes = std::fs::read(&report.eboot_path).unwrap();

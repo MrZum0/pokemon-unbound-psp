@@ -72,6 +72,19 @@ impl GbaSystem {
         self.bus.rtc.set_time(now);
     }
 
+    /// Updates `gKeypadIconTiles` in-place inside RAM-resident ROM (PSP-2000+ 64MB mode)
+    /// so toggling Swap X/O in the PSP settings overlay flips Cross and Circle icons live.
+    pub fn sync_psp_keypad_icons(&mut self, keypad_offset: u32, swap_ab: bool) -> bool {
+        if keypad_offset == crate::pak::KEYPAD_TILES_OFFSET_NONE {
+            return false;
+        }
+        if let RomBacking::InMemory(ref mut rom) = self.bus.rom {
+            crate::psp_glyphs::apply_psp_keypad_tiles_at(rom, keypad_offset as usize, swap_ab)
+        } else {
+            false
+        }
+    }
+
     pub fn load_save(&mut self, save_bytes: &[u8]) {
         self.bus.flash.load_save(save_bytes);
     }
