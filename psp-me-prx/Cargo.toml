@@ -1,0 +1,22 @@
+[package]
+name = "unbound-me-prx"
+version = "0.4.0"
+edition = "2024"
+license = "MIT"
+authors = ["MrZum0"]
+repository = "https://github.com/MrZum0/pokemon-unbound-psp"
+description = "Companion Sony PSP kernel PRX (unbound_me.prx) booting the 333 MHz Media Engine for parallel GBA PPU + VME audio offload and 4 MB EDRAM unlock"
+
+[[bin]]
+name = "unbound_me"
+path = "src/main.rs"
+
+[dependencies]
+psp = { git = "https://github.com/AndrewAltimit/rust-psp", tag = "v1.1.2", features = ["kernel"] }
+unbound-core = { path = "../crates/unbound-core", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

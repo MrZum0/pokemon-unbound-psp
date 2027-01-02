@@ -1,4 +1,5 @@
 #![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(target_os = "psp", feature(asm_experimental_arch))]
 
 extern crate alloc;
 

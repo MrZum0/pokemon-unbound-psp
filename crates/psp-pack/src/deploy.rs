@@ -60,6 +60,13 @@ pub enum RuntimeSource {
 }
 
 #[derive(Debug, Clone)]
+pub enum MePrxSource {
+    None,
+    Embedded(&'static [u8]),
+    File(PathBuf),
+}
+
+#[derive(Debug, Clone)]
 pub struct BuildRequest {
     pub firered_rom_path: PathBuf,
     pub patch_source: PatchSource,
@@ -72,6 +79,7 @@ pub struct BuildRequest {
     pub allow_non_squirrels_base: bool,
     pub runtime_config: RuntimeConfig,
     pub runtime_source: RuntimeSource,
+    pub me_prx_source: MePrxSource,
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +87,7 @@ pub struct BuildReport {
     pub game_folder: PathBuf,
     pub eboot_path: PathBuf,
     pub pak_path: PathBuf,
+    pub me_prx_path: Option<PathBuf>,
     pub patched_rom_size: usize,
     pub patched_rom_crc32: u32,
     pub block_hint_count: usize,
@@ -410,11 +419,27 @@ where
     std::fs::write(&pak_path, &pak_bytes)?;
     std::fs::write(&settings_path, req.runtime_config.to_bytes())?;
 
+    let me_prx_path = match &req.me_prx_source {
+        MePrxSource::Embedded(bytes) if !bytes.is_empty() => {
+            let p = game_folder.join("unbound_me.prx");
+            std::fs::write(&p, bytes)?;
+            Some(p)
+        }
+        MePrxSource::File(src) => {
+            let bytes = std::fs::read(src)?;
+            let p = game_folder.join("unbound_me.prx");
+            std::fs::write(&p, &bytes)?;
+            Some(p)
+        }
+        _ => None,
+    };
+
     on_progress(1.0, "PSP build complete!");
     Ok(BuildReport {
         game_folder,
         eboot_path,
         pak_path,
+        me_prx_path,
         patched_rom_size: patched_rom.len(),
         patched_rom_crc32: crc32fast::hash(&patched_rom),
         block_hint_count: hints.len(),
@@ -528,6 +553,7 @@ mod tests {
             allow_non_squirrels_base: true,
             runtime_config: RuntimeConfig::default(),
             runtime_source: RuntimeSource::PlaceholderStubForTesting,
+            me_prx_source: MePrxSource::None,
         };
 
         let mut logs = Vec::new();

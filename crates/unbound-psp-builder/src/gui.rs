@@ -6,13 +6,13 @@ use psp_pack::artwork::{
     generate_default_pic1_png, prepare_custom_png,
 };
 use psp_pack::deploy::{
-    BuildReport, BuildRequest, PatchSource, PspDrive, RuntimeSource, copy_build_to_psp,
-    detect_psp_drives, execute_build_pipeline,
+    BuildReport, BuildRequest, MePrxSource, PatchSource, PspDrive, RuntimeSource,
+    copy_build_to_psp, detect_psp_drives, execute_build_pipeline,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
-use unbound_core::config::{ClockProfile, DisplayMode, RuntimeConfig, TurboSpeed};
+use unbound_core::config::{ClockProfile, DisplayMode, FramePace, RuntimeConfig, TurboSpeed};
 use unbound_patcher::rom::{RomKind, extract_ups_from_zip, inspect_gba_rom};
 use unbound_patcher::ups::inspect_ups;
 
@@ -330,6 +330,11 @@ impl UnboundBuilderApp {
             }
         };
 
+        let me_prx_source = match crate::EMBEDDED_ME_PRX {
+            Some(bytes) => MePrxSource::Embedded(bytes),
+            None => MePrxSource::None,
+        };
+
         let req = BuildRequest {
             firered_rom_path: rom_path,
             patch_source,
@@ -342,6 +347,7 @@ impl UnboundBuilderApp {
             allow_non_squirrels_base: self.allow_non_squirrels,
             runtime_config: self.config,
             runtime_source,
+            me_prx_source,
         };
 
         self.building = true;
@@ -641,6 +647,23 @@ impl eframe::App for UnboundBuilderApp {
                                             &mut self.config.display_mode,
                                             m,
                                             m.label(),
+                                        );
+                                    }
+                                });
+                        });
+
+                        cols[1].horizontal(|ui| {
+                            ui.label("Frame Pace:");
+                            egui::ComboBox::from_id_salt("frame_pace")
+                                .selected_text(self.config.frame_pace.label())
+                                .show_ui(ui, |ui| {
+                                    for p in
+                                        [FramePace::Auto60, FramePace::Steady30, FramePace::Perf20]
+                                    {
+                                        ui.selectable_value(
+                                            &mut self.config.frame_pace,
+                                            p,
+                                            p.label(),
                                         );
                                     }
                                 });

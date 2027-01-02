@@ -110,11 +110,13 @@ pub fn load_unbound_pak() -> Result<LoadedUnboundPak, &'static str> {
     // Read pre-analyzed ARM/Thumb block hints (initializes rust-psp's 8 MB user arena if needed)
     let hints = read_hints(fd, &header);
 
-    // Measure largest contiguous free block remaining in User Partition 2 AFTER arena init
+    // Measure largest contiguous free block remaining in User Partition 2 AFTER arena init.
+    // Keep at least 5 MB headroom outside the 8 MB arena for the 2 MB MIPS JIT cache,
+    // 16K-entry LUT, double-buffered ME PpuFrameSnapshots, EWRAM, and OS allocations.
+    // On 64 MB PSP-2000+/PPSSPP with MEMSIZE=1, free_mem is ~43-44 MB (>> 37 MB needed for 32 MB ROM).
     let free_mem = unsafe { sys::sceKernelMaxFreeMemSize() } as usize;
     let rom_size = header.rom_size as usize;
-    // Keep at least 4 MB headroom outside the already-reserved 8 MB arena for ME/PPU/EWRAM/OS
-    let need_for_ram = rom_size.saturating_add(4 * 1024 * 1024);
+    let need_for_ram = rom_size.saturating_add(5 * 1024 * 1024);
 
     if free_mem >= need_for_ram {
         let mut rom_vec = Vec::new();

@@ -6,11 +6,11 @@ members = [
     "crates/psp-pack",
     "crates/unbound-psp-builder",
 ]
-# psp-runtime targets mipsel-sony-psp via cargo-psp (nightly + -Z build-std)
-exclude = ["psp-runtime"]
+# psp-runtime & psp-me-prx target mipsel-sony-psp via cargo-psp (nightly + -Z build-std)
+exclude = ["psp-runtime", "psp-me-prx"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 authors = ["MrZum0"]

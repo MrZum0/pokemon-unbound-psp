@@ -30,6 +30,8 @@ pub enum PbpError {
     BssOverwrittenByFileData { filesz: u32, bss_vaddr: u32 },
     #[error("PRX module is flagged as kernel-mode (p_paddr={paddr:#x})")]
     UnexpectedKernelMode { paddr: u32 },
+    #[error("EBOOT PARAM.SFO is missing MEMSIZE=1 (64 MB Slim+ RAM would be disabled!)")]
+    MissingMemsize64Mb,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -219,6 +221,24 @@ pub fn validate_prx_elf_layout(elf: &[u8], require_user_mode: bool) -> Result<()
     Ok(())
 }
 
+/// Validates a compiled kernel PRX ELF and guarantees `PHDR[0].p_paddr` has bit 31 set
+/// (`0x8000_0000`) when `.rodata.sceModuleInfo` declares `mod_attribute & 0x1000` (kernel mode),
+/// working around `prxgen` versions that only check `sh_flags & 0x100`.
+pub fn finalize_kernel_prx(prx_bytes: &[u8]) -> Result<Vec<u8>, PbpError> {
+    validate_prx_elf_layout(prx_bytes, false)?;
+    let e_phoff = read_u32_le(prx_bytes, 28).ok_or(PbpError::InvalidPrxElf)? as usize;
+    let p_paddr = read_u32_le(prx_bytes, e_phoff + 12).ok_or(PbpError::InvalidPrxElf)?;
+    let minfo_off = (p_paddr & 0x7FFF_FFFF) as usize;
+    let mod_attr = read_u16_le(prx_bytes, minfo_off).ok_or(PbpError::InvalidPrxElf)?;
+    if (mod_attr & 0x1000) == 0 {
+        return Err(PbpError::InvalidPrxElf);
+    }
+    let mut out = prx_bytes.to_vec();
+    let new_paddr = p_paddr | 0x8000_0000;
+    out[e_phoff + 12..e_phoff + 16].copy_from_slice(&new_paddr.to_le_bytes());
+    validate_prx_elf_layout(&out, false)?;
+    Ok(out)
+}
 /// Unpacks an `EBOOT.PBP` and validates its embedded `DATA.PSP` PRX ELF layout.
 pub fn validate_eboot_prx_layout(
     pbp_bytes: &[u8],
@@ -226,6 +246,36 @@ pub fn validate_eboot_prx_layout(
 ) -> Result<(), PbpError> {
     let sections = PbpSections::unpack(pbp_bytes)?;
     validate_prx_elf_layout(&sections.data_psp, require_user_mode)
+}
+
+/// Validates that an `EBOOT.PBP`'s `PARAM.SFO` declares `MEMSIZE=1` so PSP-2000/3000/Go/Street
+/// and PPSSPP expose the full 64 MB RAM partition instead of capping the process at 24 MB.
+pub fn validate_eboot_memsize_64mb(pbp_bytes: &[u8]) -> Result<(), PbpError> {
+    let sections = PbpSections::unpack(pbp_bytes)?;
+    let sfo =
+        crate::sfo::parse_sfo(&sections.param_sfo).map_err(|_| PbpError::MissingMemsize64Mb)?;
+    match sfo.get("MEMSIZE") {
+        Some(crate::sfo::SfoValue::U32(1)) => Ok(()),
+        _ => Err(PbpError::MissingMemsize64Mb),
+    }
+}
+
+/// Rewrites the `PARAM.SFO` inside a compiled `EBOOT.PBP` (such as `cargo-psp`'s raw output)
+/// to set the XMB title and `MEMSIZE=1` while preserving `DATA.PSP` and all artwork verbatim.
+pub fn patch_eboot_sfo(
+    pbp_bytes: &[u8],
+    title: &str,
+    enable_64mb_ram: bool,
+) -> Result<Vec<u8>, PbpError> {
+    let mut sections = PbpSections::unpack(pbp_bytes)?;
+    validate_prx_elf_layout(&sections.data_psp, true)?;
+    sections.param_sfo = crate::sfo::SfoBuilder {
+        title: title.to_string(),
+        enable_64mb_ram,
+        ..Default::default()
+    }
+    .build();
+    Ok(sections.pack())
 }
 
 #[cfg(test)]
@@ -354,5 +404,58 @@ mod tests {
     fn accepts_properly_aligned_user_mode_prx_elf() {
         let good_elf = build_synthetic_prx_elf(0x2B2B0, 0x30030, 0x3CEB4, 0x300A0, 16, 0x30150);
         validate_prx_elf_layout(&good_elf, true).expect("aligned user-mode PRX should pass");
+    }
+
+    #[test]
+    fn patches_standalone_eboot_sfo_to_enable_64mb_memsize_and_validates() {
+        let good_elf = build_synthetic_prx_elf(0x2B2B0, 0x30030, 0x3CEB4, 0x300A0, 16, 0x30150);
+        let sfo_no_memsize = crate::sfo::SfoBuilder {
+            title: "Raw cargo-psp".to_string(),
+            enable_64mb_ram: false,
+            ..Default::default()
+        }
+        .build();
+        let raw_pbp = PbpSections {
+            param_sfo: sfo_no_memsize,
+            data_psp: good_elf.clone(),
+            ..Default::default()
+        }
+        .pack();
+
+        assert!(
+            validate_eboot_memsize_64mb(&raw_pbp).is_err(),
+            "EBOOT without MEMSIZE=1 must fail memsize validation"
+        );
+
+        let patched =
+            patch_eboot_sfo(&raw_pbp, "Pokemon Unbound PSP", true).expect("patch sfo succeeds");
+        validate_eboot_prx_layout(&patched, true).expect("patched PRX layout valid");
+        validate_eboot_memsize_64mb(&patched).expect("patched EBOOT has MEMSIZE=1");
+
+        let unpacked = PbpSections::unpack(&patched).unwrap();
+        assert_eq!(unpacked.data_psp, good_elf);
+        let sfo = crate::sfo::parse_sfo(&unpacked.param_sfo).unwrap();
+        assert_eq!(
+            sfo.get("TITLE"),
+            Some(&crate::sfo::SfoValue::Utf8(
+                "Pokemon Unbound PSP".to_string()
+            ))
+        );
+        assert_eq!(sfo.get("MEMSIZE"), Some(&crate::sfo::SfoValue::U32(1)));
+    }
+
+    #[test]
+    fn finalizes_kernel_prx_sets_p_paddr_high_bit_when_module_is_kernel() {
+        let mut elf = build_synthetic_prx_elf(0x0000_0220, 0x30030, 0x3CEB4, 0x300A0, 16, 0x30150);
+        // Place MODULE_INFO.mod_attribute = 0x1000 (kernel) at file offset 0x220
+        elf[0x220..0x222].copy_from_slice(&0x1000u16.to_le_bytes());
+
+        let finalized = finalize_kernel_prx(&elf).expect("kernel PRX finalizes");
+        let p_paddr = read_u32_le(&finalized, 52 + 12).unwrap();
+        assert_eq!(p_paddr, 0x8000_0220);
+
+        // User-mode PRX (mod_attribute = 0x0000) must be rejected by finalize_kernel_prx
+        elf[0x220..0x222].copy_from_slice(&0x0000u16.to_le_bytes());
+        assert!(finalize_kernel_prx(&elf).is_err());
     }
 }

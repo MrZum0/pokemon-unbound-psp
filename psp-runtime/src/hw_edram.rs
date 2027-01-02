@@ -14,6 +14,7 @@ const NID_SCE_GE_EDRAM_SET_SIZE: u32 = 0xD863_3888;
 
 #[derive(Clone, Copy)]
 pub struct EdramLayout {
+    #[allow(dead_code)]
     pub psp_model: i32,
     pub total_bytes: u32,
     pub unlocked_4mb: bool,

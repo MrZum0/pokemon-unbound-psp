@@ -4,7 +4,9 @@ pub mod apu;
 pub mod arm7tdmi;
 pub mod bios_hle;
 pub mod bus;
+pub mod fast_mem;
 pub mod flash;
+pub mod me_mailbox;
 pub mod mips_dynarec;
 pub mod ppu;
 pub mod rtc;
@@ -43,15 +45,25 @@ pub struct GbaSystem {
     pub dynarec: MipsDynarec,
     pub frame_count: u64,
     pub dynarec_enabled: bool,
+    pub jit_cycles: u64,
+    pub interp_cycles: u64,
 }
 
 impl GbaSystem {
     pub fn new(rom: RomBacking, hints: &[BlockHint]) -> Self {
+        Self::new_with_jit_capacity(rom, hints, 2 * 1024 * 1024)
+    }
+
+    pub fn new_with_jit_capacity(
+        rom: RomBacking,
+        hints: &[BlockHint],
+        jit_capacity_bytes: usize,
+    ) -> Self {
         let mut bus = GbaBus::new(rom);
         bus.reset();
         let mut cpu = Arm7Tdmi::new();
         cpu.reset_skip_bios();
-        let mut dynarec = MipsDynarec::new(512 * 1024);
+        let mut dynarec = MipsDynarec::new(jit_capacity_bytes);
         dynarec.seed_hints(hints);
         Self {
             cpu,
@@ -59,6 +71,8 @@ impl GbaSystem {
             dynarec,
             frame_count: 0,
             dynarec_enabled: true,
+            jit_cycles: 0,
+            interp_cycles: 0,
         }
     }
 
@@ -107,13 +121,15 @@ impl GbaSystem {
         &mut self.bus.apu
     }
 
-    /// Advances timers and APU in fine <=128-cycle slices while halted so DirectSound
-    /// Timer 0 overflows stay accurately interleaved with 44.1 kHz sample output.
+    /// Advances timers and APU by jumping directly to the next active timer overflow
+    /// (typically 924–1254 cycles for GBA DirectSound Timer 0, or the full remaining slice when
+    /// no timers are active), keeping audio timing 100% exact with ~10x fewer loop iterations.
     #[inline]
     fn advance_halted_cycles(&mut self, mut rem: u32) -> u32 {
         let mut advanced = 0u32;
         while rem > 0 {
-            let chunk = rem.min(128);
+            let next_tmr = self.bus.cycles_until_next_timer_overflow();
+            let chunk = rem.min(next_tmr.max(1));
             self.bus.step_timers(chunk);
             self.bus.apu.step_cycles(chunk);
             rem -= chunk;
@@ -197,7 +213,7 @@ impl GbaSystem {
                     true
                 } else if !self.dynarec.is_rejected_mode(pc, is_thumb) {
                     let compiled = if is_thumb {
-                        let mut preview = [0u16; 24];
+                        let mut preview = [0u16; 48];
                         for (i, slot) in preview.iter_mut().enumerate() {
                             *slot = self.bus.fetch16(pc.wrapping_add((i as u32) * 2));
                         }
@@ -207,7 +223,7 @@ impl GbaSystem {
                                 bus_ref.fetch32(addr)
                             })
                     } else {
-                        let mut preview = [0u32; 24];
+                        let mut preview = [0u32; 48];
                         for (i, slot) in preview.iter_mut().enumerate() {
                             *slot = self.bus.fetch32(pc.wrapping_add((i as u32) * 4));
                         }
@@ -239,23 +255,31 @@ impl GbaSystem {
                             );
                         }
                     }
-                    let budget = (target_cycles - ran).clamp(1, 384) as i32;
-                    let mem = self.bus.jit_mem_map(self.dynarec.iwram_code_mask);
+                    if pending_sync > 0 {
+                        self.bus.step_timers(pending_sync);
+                        self.bus.apu.step_cycles(pending_sync);
+                        pending_sync = 0;
+                    }
+                    let timer_due = self.bus.cycles_until_next_timer_overflow();
+                    let budget = (target_cycles - ran).min(timer_due.max(1)).min(960) as i32;
+                    let mut mem = self.bus.jit_mem_map(self.dynarec.iwram_code_mask);
                     let step_c = unsafe {
                         self.dynarec
-                            .execute_chained_psp(&mut self.cpu.ctx, &mem, budget)
+                            .execute_chained_psp(&mut self.cpu.ctx, &mut mem, budget)
                     };
+                    self.bus.dirty_vram_mask |= mem.vram_dirty_mask;
                     if step_c > 0 {
                         ran = ran.saturating_add(step_c);
+                        self.jit_cycles = self.jit_cycles.saturating_add(step_c as u64);
                         pending_sync = pending_sync.saturating_add(step_c);
-                        if pending_sync >= 192 {
+                        if pending_sync >= 192 || pending_sync >= timer_due {
                             self.bus.step_timers(pending_sync);
                             self.bus.apu.step_cycles(pending_sync);
                             pending_sync = 0;
                         }
                         continue;
                     }
-                    // step_c == 0 means the first instruction bailed on I/O/VRAM/Flash/SMC:
+                    // step_c == 0 means the first instruction bailed on I/O/Flash/SMC:
                     // fall through cleanly to execute that single instruction in the interpreter!
                 }
             }
@@ -263,6 +287,7 @@ impl GbaSystem {
             let _ = flush_icache;
             let step_c = self.cpu.step(&mut self.bus);
             ran = ran.saturating_add(step_c);
+            self.interp_cycles = self.interp_cycles.saturating_add(step_c as u64);
             pending_sync = pending_sync.saturating_add(step_c);
             if pending_sync >= 192 {
                 self.bus.step_timers(pending_sync);

@@ -504,10 +504,23 @@ impl GbaApu {
             }
         }
 
-        let mut accum = (self.cycle_accum as u64) + (cycles as u64) * (RESAMPLE_NUM as u64);
-        if accum < RESAMPLE_DEN as u64 {
-            self.cycle_accum = accum as u32;
-            return;
+        // Pure 32-bit Bresenham fast path (eliminates 64-bit software helper calls on 32-bit MIPS):
+        // Since cycle_accum < 4_194_304 and 300_000 * 11_025 = 3_307_500_000 < u32::MAX, u32 never overflows!
+        let mut accum_u32: u32 = 0;
+        let mut accum_u64: u64 = 0;
+        let use_u32 = cycles <= 300_000;
+        if use_u32 {
+            accum_u32 = self.cycle_accum + cycles * RESAMPLE_NUM;
+            if accum_u32 < RESAMPLE_DEN {
+                self.cycle_accum = accum_u32;
+                return;
+            }
+        } else {
+            accum_u64 = (self.cycle_accum as u64) + (cycles as u64) * (RESAMPLE_NUM as u64);
+            if accum_u64 < RESAMPLE_DEN as u64 {
+                self.cycle_accum = accum_u64 as u32;
+                return;
+            }
         }
 
         if master_on {
@@ -532,8 +545,18 @@ impl GbaApu {
         let vol_r = ((cnt_l & 7) as i32) + 1;
         let vol_l = (((cnt_l >> 4) & 7) as i32) + 1;
 
-        while accum >= RESAMPLE_DEN as u64 {
-            accum -= RESAMPLE_DEN as u64;
+        loop {
+            if use_u32 {
+                if accum_u32 < RESAMPLE_DEN {
+                    break;
+                }
+                accum_u32 -= RESAMPLE_DEN;
+            } else {
+                if accum_u64 < RESAMPLE_DEN as u64 {
+                    break;
+                }
+                accum_u64 -= RESAMPLE_DEN as u64;
+            }
             let idx = self.batch.count as usize;
             if idx >= AUDIO_BATCH_SAMPLES {
                 continue;
@@ -575,7 +598,7 @@ impl GbaApu {
             }
             self.batch.count += 1;
         }
-        self.cycle_accum = accum as u32;
+        self.cycle_accum = if use_u32 { accum_u32 } else { accum_u64 as u32 };
     }
 
     pub fn clear_batch(&mut self) {

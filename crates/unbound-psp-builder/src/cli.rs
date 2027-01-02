@@ -3,7 +3,8 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use psp_pack::deploy::{
-    BuildRequest, PatchSource, RuntimeSource, detect_psp_drives, execute_build_pipeline,
+    BuildRequest, MePrxSource, PatchSource, RuntimeSource, detect_psp_drives,
+    execute_build_pipeline,
 };
 use std::path::PathBuf;
 use unbound_core::config::{ClockProfile, DisplayMode, RuntimeConfig, TurboSpeed};
@@ -33,6 +34,19 @@ pub enum Command {
     ExportIcon(ExportIconArgs),
     /// Verify a compiled PSP EBOOT.PBP has valid single-LOAD PRX section alignment and user mode
     VerifyEboot(VerifyEbootArgs),
+    /// Patch a compiled standalone EBOOT.PBP's PARAM.SFO in-place to set MEMSIZE=1 (64 MB RAM)
+    PatchEbootSfo(PatchEbootSfoArgs),
+    /// Validate a compiled kernel PRX (unbound_me.prx) and ensure PHDR p_paddr kernel bit is set
+    FinalizeKernelPrx(FinalizeKernelPrxArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct FinalizeKernelPrxArgs {
+    /// Path to raw .prx file built by cargo-psp
+    pub path: PathBuf,
+    /// Optional output path (defaults to overwriting <path> in-place)
+    #[arg(long)]
+    pub out: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -42,6 +56,21 @@ pub struct VerifyEbootArgs {
     /// Allow kernel-mode PRX modules (disabled by default to catch Partition 1 OOM regressions)
     #[arg(long, default_value_t = false)]
     pub allow_kernel: bool,
+    /// Require PARAM.SFO to contain MEMSIZE=1 (64 MB Slim+/PPSSPP RAM)
+    #[arg(long, default_value_t = false)]
+    pub require_memsize: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PatchEbootSfoArgs {
+    /// Path to EBOOT.PBP to update in-place (or source when --out is given)
+    pub path: PathBuf,
+    /// Optional output path (defaults to overwriting <path> in-place)
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// XMB title written into PARAM.SFO
+    #[arg(long, default_value = "Pokemon Unbound PSP")]
+    pub title: String,
 }
 
 #[derive(Debug, Args)]
@@ -95,6 +124,9 @@ pub struct BuildArgs {
     /// Path to prebuilt runtime EBOOT.PBP or DATA.PSP (skips compiling psp-runtime with cargo-psp)
     #[arg(long)]
     pub prebuilt_runtime: Option<PathBuf>,
+    /// Optional path to companion Media Engine kernel PRX (unbound_me.prx)
+    #[arg(long)]
+    pub me_prx: Option<PathBuf>,
     /// Path to psp-runtime crate directory when compiling from source via cargo-psp
     #[arg(long, default_value = "psp-runtime")]
     pub runtime_dir: PathBuf,
@@ -184,6 +216,7 @@ pub fn build_request_from_args(args: &BuildArgs) -> Result<BuildRequest> {
         swap_ab: false,
         turbo_speed: TurboSpeed::X2,
         clock_profile: map_clock(args.clock),
+        frame_pace: unbound_core::config::FramePace::Auto60,
         use_media_engine: !args.no_me,
         use_vme_audio: !args.no_vme,
         unlock_4mb_vram: !args.no_4mb_vram,
@@ -191,6 +224,14 @@ pub fn build_request_from_args(args: &BuildArgs) -> Result<BuildRequest> {
         show_hud: false,
         psp_button_prompts: !args.no_psp_prompts,
         active_save_slot: 1,
+    };
+
+    let me_prx_source = if let Some(path) = &args.me_prx {
+        MePrxSource::File(path.clone())
+    } else if let Some(embedded) = crate::EMBEDDED_ME_PRX {
+        MePrxSource::Embedded(embedded)
+    } else {
+        MePrxSource::None
     };
 
     Ok(BuildRequest {
@@ -205,6 +246,7 @@ pub fn build_request_from_args(args: &BuildArgs) -> Result<BuildRequest> {
         allow_non_squirrels_base: args.allow_non_squirrels,
         runtime_config,
         runtime_source,
+        me_prx_source,
     })
 }
 
@@ -307,9 +349,53 @@ pub fn run_cli_command(cmd: Command) -> Result<()> {
                 .with_context(|| format!("failed to read {}", args.path.display()))?;
             psp_pack::pbp::validate_eboot_prx_layout(&bytes, !args.allow_kernel)
                 .with_context(|| format!("PRX layout check failed for {}", args.path.display()))?;
+            if args.require_memsize {
+                psp_pack::pbp::validate_eboot_memsize_64mb(&bytes).with_context(|| {
+                    format!(
+                        "PARAM.SFO MEMSIZE=1 check failed for {}",
+                        args.path.display()
+                    )
+                })?;
+            }
             println!(
-                "OK: {} passed PRX ELF layout verification",
-                args.path.display()
+                "OK: {} passed PRX ELF layout verification{}",
+                args.path.display(),
+                if args.require_memsize {
+                    " + MEMSIZE=1"
+                } else {
+                    ""
+                }
+            );
+            Ok(())
+        }
+        Command::PatchEbootSfo(args) => {
+            let bytes = std::fs::read(&args.path)
+                .with_context(|| format!("failed to read {}", args.path.display()))?;
+            let patched = psp_pack::pbp::patch_eboot_sfo(&bytes, &args.title, true)
+                .with_context(|| format!("failed to patch PARAM.SFO in {}", args.path.display()))?;
+            let dst = args.out.as_deref().unwrap_or(&args.path);
+            std::fs::write(dst, &patched)
+                .with_context(|| format!("failed to write {}", dst.display()))?;
+            println!(
+                "OK: wrote {} with PARAM.SFO MEMSIZE=1 (title='{}')",
+                dst.display(),
+                args.title
+            );
+            Ok(())
+        }
+        Command::FinalizeKernelPrx(args) => {
+            let bytes = std::fs::read(&args.path)
+                .with_context(|| format!("failed to read {}", args.path.display()))?;
+            let finalized = psp_pack::pbp::finalize_kernel_prx(&bytes).with_context(|| {
+                format!("failed to finalize kernel PRX {}", args.path.display())
+            })?;
+            let dst = args.out.as_deref().unwrap_or(&args.path);
+            std::fs::write(dst, &finalized)
+                .with_context(|| format!("failed to write {}", dst.display()))?;
+            println!(
+                "OK: finalized kernel PRX {} ({} bytes)",
+                dst.display(),
+                finalized.len()
             );
             Ok(())
         }
@@ -381,12 +467,35 @@ mod tests {
 
     #[test]
     fn cli_parses_verify_eboot_command() {
-        let cli = Cli::try_parse_from(["unbound-psp-builder", "verify-eboot", "EBOOT.PBP"])
-            .expect("parse verify-eboot");
+        let cli = Cli::try_parse_from([
+            "unbound-psp-builder",
+            "verify-eboot",
+            "EBOOT.PBP",
+            "--require-memsize",
+        ])
+        .expect("parse verify-eboot");
         let Command::VerifyEboot(args) = cli.command.unwrap() else {
             panic!("expected verify-eboot");
         };
         assert!(!args.allow_kernel);
+        assert!(args.require_memsize);
         assert_eq!(args.path, PathBuf::from("EBOOT.PBP"));
+    }
+
+    #[test]
+    fn cli_parses_patch_eboot_sfo_command() {
+        let cli = Cli::try_parse_from([
+            "unbound-psp-builder",
+            "patch-eboot-sfo",
+            "EBOOT.PBP",
+            "--title",
+            "Pokemon Unbound PSP",
+        ])
+        .expect("parse patch-eboot-sfo");
+        let Command::PatchEbootSfo(args) = cli.command.unwrap() else {
+            panic!("expected patch-eboot-sfo");
+        };
+        assert_eq!(args.path, PathBuf::from("EBOOT.PBP"));
+        assert_eq!(args.title, "Pokemon Unbound PSP");
     }
 }

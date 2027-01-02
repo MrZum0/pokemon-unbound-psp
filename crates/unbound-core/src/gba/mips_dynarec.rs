@@ -20,17 +20,17 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 pub const MAX_BLOCK_MIPS_INSNS: usize = 512;
-const MAX_THUMB_BLOCK_OPS: usize = 24;
-const MAX_ARM_BLOCK_OPS: usize = 24;
-const LOOKUP_TABLE_LEN: usize = 4096;
+const MAX_THUMB_BLOCK_OPS: usize = 48;
+const MAX_ARM_BLOCK_OPS: usize = 48;
+const LOOKUP_TABLE_LEN: usize = 16_384;
 const LOOKUP_TABLE_MASK: usize = LOOKUP_TABLE_LEN - 1;
-const TRAMPOLINE_WORDS: usize = 64;
+const MAX_TRAMPOLINE_WORDS: usize = 1024;
 
 #[cfg(not(target_os = "psp"))]
 const SIM_CODE_VA: u32 = 0x6000_0000;
 
 // Conservative word budget reserved for a single GBA instruction + final exit stub
-const MAX_SINGLE_OP_WORDS: usize = 72;
+const MAX_SINGLE_OP_WORDS: usize = 96;
 const MAX_EPILOGUE_WORDS: usize = 16;
 
 // Flag liveness bitmask for backward dead-flag elimination
@@ -119,9 +119,14 @@ const S0: u32 = 16; // persistent *const LutEntry
 const S1: u32 = 17; // persistent initial_budget
 const S2: u32 = 18; // persistent &DISPATCH stub
 const S3: u32 = 19; // persistent &EXIT stub
-const T8: u32 = 24; // scratch 2
-const T9: u32 = 25; // scratch 3
+const S4: u32 = 20; // persistent &STUB_LOAD_U32
+const S5: u32 = 21; // persistent &STUB_LOAD_U16
+const S6: u32 = 22; // persistent &STUB_STORE_U32
+const S7: u32 = 23; // persistent &STUB_STORE_U16
+const T8: u32 = 24; // scratch 2 / stub val in-out
+const T9: u32 = 25; // scratch 3 / indirect stub target
 const SP: u32 = 29;
+const FP: u32 = 30; // persistent &STUB_FP_BASE (U8/S8/S16 load & U8 store)
 const RA: u32 = 31;
 
 #[inline(always)]
@@ -210,14 +215,29 @@ const fn mips_srl(rd: u32, rt: u32, sa: u32) -> u32 {
 const fn mips_sra(rd: u32, rt: u32, sa: u32) -> u32 {
     mips_r(0, rt, rd, sa & 31, 0x03)
 }
+const fn mips_sllv(rd: u32, rt: u32, rs: u32) -> u32 {
+    mips_r(rs, rt, rd, 0, 0x04)
+}
 const fn mips_srlv(rd: u32, rt: u32, rs: u32) -> u32 {
     mips_r(rs, rt, rd, 0, 0x06)
+}
+const fn mips_srav(rd: u32, rt: u32, rs: u32) -> u32 {
+    mips_r(rs, rt, rd, 0, 0x07)
 }
 const fn mips_jr(rs: u32) -> u32 {
     mips_r(rs, 0, 0, 0, 0x08)
 }
+const fn mips_jalr(rd: u32, rs: u32) -> u32 {
+    mips_r(rs, 0, rd, 0, 0x09)
+}
+const fn mips_mfhi(rd: u32) -> u32 {
+    mips_r(0, 0, rd, 0, 0x10)
+}
 const fn mips_mflo(rd: u32) -> u32 {
     mips_r(0, 0, rd, 0, 0x12)
+}
+const fn mips_mult(rs: u32, rt: u32) -> u32 {
+    mips_r(rs, rt, 0, 0, 0x18)
 }
 const fn mips_multu(rs: u32, rt: u32) -> u32 {
     mips_r(rs, rt, 0, 0, 0x19)
@@ -310,10 +330,20 @@ impl Default for ScannedOp {
 enum ArmKind {
     DataProc,
     Mul,
+    MulLong,
     SingleXfer,
     HalfXfer,
+    BlockXfer,
     Branch,
     Bx,
+}
+
+#[derive(Clone, Copy)]
+struct StubOffsets {
+    fp_off_load_u8: i16,
+    fp_off_load_s8: i16,
+    fp_off_load_s16: i16,
+    fp_off_store_u8: i16,
 }
 
 #[derive(Clone, Copy)]
@@ -446,6 +476,13 @@ fn scan_thumb_op(pc: u32, op: u16, next_op: Option<u16>, allow_pc_load: bool) ->
                         info.writes_flags = FL_NZ;
                         Some(info)
                     }
+                    0x2 | 0x3 | 0x4 | 0x7 => {
+                        info.read_low = (1 << rd) | (1 << rs);
+                        info.write_low = 1 << rd;
+                        info.reads_flags = FL_C;
+                        info.writes_flags = FL_NZC;
+                        Some(info)
+                    }
                     0x5 | 0x6 => {
                         info.read_low = (1 << rd) | (1 << rs);
                         info.write_low = 1 << rd;
@@ -462,17 +499,17 @@ fn scan_thumb_op(pc: u32, op: u16, next_op: Option<u16>, allow_pc_load: bool) ->
                 let rs = ((op >> 3) & 7) as u8 | (h2 << 3);
                 match (op >> 8) & 3 {
                     0 => {
-                        if rd == 15 {
-                            return None;
+                        if rs < 8 {
+                            info.read_low |= 1 << rs;
                         }
-                        if rd < 8 {
+                        if rd == 15 {
+                            info.cycles = 3;
+                            info.is_terminator = true;
+                        } else if rd < 8 {
                             info.read_low |= 1 << rd;
                             info.write_low |= 1 << rd;
                         } else {
                             info.writes_hi_or_sp = true;
-                        }
-                        if rs < 8 {
-                            info.read_low |= 1 << rs;
                         }
                         Some(info)
                     }
@@ -487,13 +524,13 @@ fn scan_thumb_op(pc: u32, op: u16, next_op: Option<u16>, allow_pc_load: bool) ->
                         Some(info)
                     }
                     2 => {
-                        if rd == 15 {
-                            return None;
-                        }
                         if rs < 8 {
                             info.read_low |= 1 << rs;
                         }
-                        if rd < 8 {
+                        if rd == 15 {
+                            info.cycles = 3;
+                            info.is_terminator = true;
+                        } else if rd < 8 {
                             info.write_low |= 1 << rd;
                         } else {
                             info.writes_hi_or_sp = true;
@@ -707,9 +744,22 @@ fn scan_arm_op(pc: u32, op: u32) -> Option<ScannedArmOp> {
         return Some(info);
     }
 
-    // LDM / STM -> interpreter
+    // LDM / STM (non-PSR-force, rn != 15, non-empty rlist, no PC store)
     if (op & 0x0E00_0000) == 0x0800_0000 {
-        return None;
+        let psr_force = (op & (1 << 22)) != 0;
+        let load = (op & (1 << 20)) != 0;
+        let rn = ((op >> 16) & 0xF) as usize;
+        let rlist = op & 0xFFFF;
+        let count = rlist.count_ones();
+        if psr_force || rn == 15 || count == 0 || (!load && (rlist & (1 << 15)) != 0) {
+            return None;
+        }
+        let load_pc = load && (rlist & (1 << 15)) != 0;
+        info.kind = ArmKind::BlockXfer;
+        info.cycles = 2 + count;
+        info.can_bail = true;
+        info.is_terminator = load_pc && cond == 0xE;
+        return Some(info);
     }
 
     // Single Data Transfer (LDR / STR / LDRB / STRB)
@@ -756,8 +806,23 @@ fn scan_arm_op(pc: u32, op: u32) -> Option<ScannedArmOp> {
             info.writes_flags = if s { FL_NZ } else { 0 };
             return Some(info);
         }
-        // Reject UMULL/SMULL/SWP
-        if (op & 0x0F80_00F0) == 0x0080_0090 || (op & 0x0FB0_0FF0) == 0x0100_0090 {
+        // UMULL / UMLAL / SMULL / SMLAL
+        if (op & 0x0F80_00F0) == 0x0080_0090 {
+            let rd_hi = ((op >> 16) & 0xF) as usize;
+            let rd_lo = ((op >> 12) & 0xF) as usize;
+            let rs = ((op >> 8) & 0xF) as usize;
+            let rm = (op & 0xF) as usize;
+            if rd_hi == 15 || rd_lo == 15 || rs == 15 || rm == 15 || rd_hi == rd_lo {
+                return None;
+            }
+            let s = (op & (1 << 20)) != 0;
+            info.kind = ArmKind::MulLong;
+            info.cycles = 4;
+            info.writes_flags = if s { FL_NZ } else { 0 };
+            return Some(info);
+        }
+        // Reject SWP
+        if (op & 0x0FB0_0FF0) == 0x0100_0090 {
             return None;
         }
         // Halfword / Signed Byte Transfer (LDRH / STRH / LDRSB / LDRSH)
@@ -832,11 +897,14 @@ fn scan_arm_op(pc: u32, op: u32) -> Option<ScannedArmOp> {
 pub struct MipsDynarec {
     code_buf: Vec<u32>,
     capacity_words: usize,
+    trampoline_words: usize,
+    stubs: StubOffsets,
     lookup_table: Vec<Option<CompiledBlock>>,
     native_lut: Vec<LutEntry>,
     rejected_tags: Vec<u32>,
     hint_addrs: Vec<u32>,
     pub compiled_count: u32,
+    pub cache_wraps: u32,
     pub executed_blocks: u64,
     pub iwram_code_mask: u32,
     pub has_iwram_blocks: bool,
@@ -845,94 +913,430 @@ pub struct MipsDynarec {
 
 impl MipsDynarec {
     pub fn new(capacity_bytes: usize) -> Self {
-        let capacity_words = (capacity_bytes / 4).max(1024);
+        let capacity_words = (capacity_bytes / 4).max(2048);
         let mut code_buf = Vec::with_capacity(capacity_words);
-        Self::emit_trampoline(&mut code_buf);
+        let (trampoline_words, stubs) = Self::emit_trampoline_and_stubs(&mut code_buf);
         Self {
             code_buf,
             capacity_words,
+            trampoline_words,
+            stubs,
             lookup_table: vec![None; LOOKUP_TABLE_LEN],
             native_lut: vec![LutEntry::EMPTY; LOOKUP_TABLE_LEN],
             rejected_tags: vec![u32::MAX; LOOKUP_TABLE_LEN],
             hint_addrs: Vec::new(),
             compiled_count: 0,
+            cache_wraps: 0,
             executed_blocks: 0,
             iwram_code_mask: 0,
             has_iwram_blocks: false,
-            cache_flushed_since_sync: true, // Flush initial trampoline before first PSP run
+            cache_flushed_since_sync: true, // Flush initial trampoline + stubs before first PSP run
         }
     }
 
-    /// Emits the permanent 64-word position-independent MIPS Chained Runner Trampoline
-    /// at `code_buf[0..TRAMPOLINE_WORDS]`:
-    /// `extern "C" fn(*mut CpuContext, *const JitMemMap, *const LutEntry, i32) -> u32`
-    fn emit_trampoline(buf: &mut Vec<u32>) {
+    #[inline]
+    fn patch_vec_branch(buf: &mut [u32], branch_idx: usize, target_idx: usize) {
+        let rel = (target_idx as isize) - (branch_idx as isize) - 1;
+        let imm = (rel as i16) as u16;
+        buf[branch_idx] = (buf[branch_idx] & 0xFFFF_0000) | (imm as u32);
+    }
+
+    #[inline]
+    fn patch_vec_branch_here(buf: &mut [u32], branch_idx: usize) {
+        let target_idx = buf.len();
+        Self::patch_vec_branch(buf, branch_idx, target_idx);
+    }
+
+    /// Emits one shared out-of-line memory load subroutine inside the permanent trampoline.
+    /// ABI: `$v1` = GBA address (preserved!), `$a1` = `*mut JitMemMap`.
+    /// Returns: `$at = 0` & `$t8 = value` on hit (IWRAM/EWRAM/ROM/VRAM/PRAM/OAM), or `$at = 1` on bail.
+    fn emit_shared_load_stub(buf: &mut Vec<u32>, width: u8) {
+        let align_mask = match width & 0x0F {
+            4 => 3u16,
+            2 => 1u16,
+            _ => 0u16,
+        };
+        let mut bails: Vec<usize> = Vec::new();
+        let emit_ld = |buf: &mut Vec<u32>, dst: u32, base: u32| match width {
+            1 => buf.push(mips_lbu(dst, 0, base)),
+            2 => buf.push(mips_lhu(dst, 0, base)),
+            4 => buf.push(mips_lw(dst, 0, base)),
+            0x81 => buf.push(mips_lb(dst, 0, base)),
+            _ => buf.push(mips_lh(dst, 0, base)),
+        };
+
+        if align_mask != 0 {
+            buf.push(mips_andi(AT, V1, align_mask));
+            bails.push(buf.len());
+            buf.push(mips_bne(AT, ZERO, 0));
+            buf.push(mips_srl(T8, V1, 24)); // delay slot: region in $t8
+        } else {
+            buf.push(mips_srl(T8, V1, 24));
+        }
+
+        // 1. IWRAM (region == 3)
+        buf.push(mips_addiu(AT, T8, -3));
+        let not_iwram = buf.len();
+        buf.push(mips_bne(AT, ZERO, 0));
+        buf.push(mips_lw(T9, 12, A1)); // delay slot: iwram_ptr
+        buf.push(mips_andi(AT, V1, 0x7FFF));
+        buf.push(mips_addu(T9, T9, AT));
+        emit_ld(buf, T8, T9);
+        buf.push(mips_jr(RA));
+        buf.push(mips_ori(AT, ZERO, 0));
+
+        // 2. EWRAM (region == 2)
+        Self::patch_vec_branch_here(buf, not_iwram);
+        buf.push(mips_addiu(AT, T8, -2));
+        let not_ewram = buf.len();
+        buf.push(mips_bne(AT, ZERO, 0));
+        buf.push(mips_lw(T9, 8, A1)); // delay slot: ewram_ptr
+        buf.push(mips_lui(AT, 0x0003));
+        buf.push(mips_ori(AT, AT, 0xFFFF));
+        buf.push(mips_and(AT, V1, AT));
+        buf.push(mips_addu(T9, T9, AT));
+        emit_ld(buf, T8, T9);
+        buf.push(mips_jr(RA));
+        buf.push(mips_ori(AT, ZERO, 0));
+
+        // 3. ROM (region == 8 or 9)
+        Self::patch_vec_branch_here(buf, not_ewram);
+        buf.push(mips_addiu(AT, T8, -8));
+        buf.push(mips_sltiu(AT, AT, 2));
+        let not_rom = buf.len();
+        buf.push(mips_beq(AT, ZERO, 0));
+        buf.push(mips_lw(T9, 0, A1)); // delay slot: rom_ptr
+        bails.push(buf.len());
+        buf.push(mips_beq(T9, ZERO, 0));
+        buf.push(mips_lui(AT, 0x01FF)); // delay slot
+        buf.push(mips_ori(AT, AT, 0xFFFF));
+        buf.push(mips_and(T8, V1, AT));
+        buf.push(mips_sltiu(AT, T8, 0x0100));
+        bails.push(buf.len());
+        buf.push(mips_bne(AT, ZERO, 0));
+        buf.push(mips_lw(AT, 4, A1)); // delay slot: rom_len
+        buf.push(mips_addiu(AT, AT, -3));
+        buf.push(mips_sltu(AT, T8, AT));
+        bails.push(buf.len());
+        buf.push(mips_beq(AT, ZERO, 0));
+        buf.push(mips_addu(T9, T9, T8)); // delay slot
+        emit_ld(buf, T8, T9);
+        buf.push(mips_jr(RA));
+        buf.push(mips_ori(AT, ZERO, 0));
+
+        // 4. VRAM (region == 6, 96 KB with 0x18000..0x1FFFF -> 0x10000..0x17FFF mirror)
+        Self::patch_vec_branch_here(buf, not_rom);
+        buf.push(mips_addiu(AT, T8, -6));
+        let not_vram = buf.len();
+        buf.push(mips_bne(AT, ZERO, 0));
+        buf.push(mips_lw(T9, 24, A1)); // delay slot: vram_ptr
+        buf.push(mips_lui(AT, 0x0001));
+        buf.push(mips_ori(AT, AT, 0xFFFF));
+        buf.push(mips_and(T8, V1, AT));
+        buf.push(mips_lui(AT, 0x0001));
+        buf.push(mips_ori(AT, AT, 0x8000));
+        buf.push(mips_sltu(AT, T8, AT));
+        let vram_ok = buf.len();
+        buf.push(mips_bne(AT, ZERO, 0));
+        buf.push(mips_nop());
+        buf.push(mips_addiu(T8, T8, i16::MIN)); // -0x8000
+        Self::patch_vec_branch_here(buf, vram_ok);
+        buf.push(mips_addu(T9, T9, T8));
+        emit_ld(buf, T8, T9);
+        buf.push(mips_jr(RA));
+        buf.push(mips_ori(AT, ZERO, 0));
+
+        // 5. PRAM (region == 5, 1 KB)
+        Self::patch_vec_branch_here(buf, not_vram);
+        buf.push(mips_addiu(AT, T8, -5));
+        let not_pram = buf.len();
+        buf.push(mips_bne(AT, ZERO, 0));
+        buf.push(mips_lw(T9, 20, A1)); // delay slot: pram_ptr
+        buf.push(mips_andi(AT, V1, 0x03FF));
+        buf.push(mips_addu(T9, T9, AT));
+        emit_ld(buf, T8, T9);
+        buf.push(mips_jr(RA));
+        buf.push(mips_ori(AT, ZERO, 0));
+
+        // 6. OAM (region == 7, 1 KB)
+        Self::patch_vec_branch_here(buf, not_pram);
+        buf.push(mips_addiu(AT, T8, -7));
+        bails.push(buf.len());
+        buf.push(mips_bne(AT, ZERO, 0));
+        buf.push(mips_lw(T9, 28, A1)); // delay slot: oam_ptr
+        buf.push(mips_andi(AT, V1, 0x03FF));
+        buf.push(mips_addu(T9, T9, AT));
+        emit_ld(buf, T8, T9);
+        buf.push(mips_jr(RA));
+        buf.push(mips_ori(AT, ZERO, 0));
+
+        // Bailout return ($at = 1)
+        let bail_idx = buf.len();
+        for b in bails {
+            Self::patch_vec_branch(buf, b, bail_idx);
+        }
+        buf.push(mips_jr(RA));
+        buf.push(mips_ori(AT, ZERO, 1));
+    }
+
+    /// Emits one shared out-of-line memory store subroutine inside the permanent trampoline.
+    /// ABI: `$v1` = GBA address (preserved!), `$t8` = value, `$a1` = `*mut JitMemMap`.
+    /// Returns: `$at = 0` on hit, `$at = 1` on bail (I/O, Flash, IWRAM SMC, or 8-bit VRAM/PRAM/OAM).
+    fn emit_shared_store_stub(buf: &mut Vec<u32>, width: u8) {
+        let align_mask = match width {
+            4 => 3u16,
+            2 => 1u16,
+            _ => 0u16,
+        };
+        let mut bails: Vec<usize> = Vec::new();
+        let emit_st = |buf: &mut Vec<u32>, src: u32, base: u32| match width {
+            1 => buf.push(mips_sb(src, 0, base)),
+            2 => buf.push(mips_sh(src, 0, base)),
+            _ => buf.push(mips_sw(src, 0, base)),
+        };
+
+        buf.push(mips_srl(T9, V1, 24)); // region in $t9
+
+        // 1. IWRAM (region == 3) with 1 KB code-page SMC guard
+        buf.push(mips_addiu(AT, T9, -3));
+        let not_iwram = buf.len();
+        buf.push(mips_bne(AT, ZERO, 0));
+        buf.push(mips_nop());
+        buf.push(mips_lw(AT, 16, A1)); // iwram_code_mask
+        let no_smc = buf.len();
+        buf.push(mips_beq(AT, ZERO, 0));
+        buf.push(mips_srl(T9, V1, 10)); // delay slot
+        buf.push(mips_andi(T9, T9, 31));
+        buf.push(mips_srlv(AT, AT, T9));
+        buf.push(mips_andi(AT, AT, 1));
+        bails.push(buf.len());
+        buf.push(mips_bne(AT, ZERO, 0));
+        buf.push(mips_nop());
+        Self::patch_vec_branch_here(buf, no_smc);
+        buf.push(mips_lw(T9, 12, A1)); // iwram_ptr
+        buf.push(mips_andi(AT, V1, 0x7FFF & !align_mask));
+        buf.push(mips_addu(T9, T9, AT));
+        emit_st(buf, T8, T9);
+        buf.push(mips_jr(RA));
+        buf.push(mips_ori(AT, ZERO, 0));
+
+        // 2. EWRAM (region == 2)
+        Self::patch_vec_branch_here(buf, not_iwram);
+        buf.push(mips_addiu(AT, T9, -2));
+        let not_ewram = buf.len();
+        buf.push(mips_bne(AT, ZERO, 0));
+        buf.push(mips_nop());
+        buf.push(mips_lw(T9, 8, A1)); // ewram_ptr
+        buf.push(mips_lui(AT, 0x0003));
+        buf.push(mips_ori(AT, AT, !align_mask));
+        buf.push(mips_and(AT, V1, AT));
+        buf.push(mips_addu(T9, T9, AT));
+        emit_st(buf, T8, T9);
+        buf.push(mips_jr(RA));
+        buf.push(mips_ori(AT, ZERO, 0));
+
+        if width != 1 {
+            // 3. VRAM (region == 6, 16/32-bit; updates mem.vram_dirty_mask inline!)
+            Self::patch_vec_branch_here(buf, not_ewram);
+            buf.push(mips_addiu(AT, T9, -6));
+            let not_vram = buf.len();
+            buf.push(mips_bne(AT, ZERO, 0));
+            buf.push(mips_nop());
+            buf.push(mips_lui(AT, 0x0001));
+            buf.push(mips_ori(AT, AT, !align_mask));
+            buf.push(mips_and(T9, V1, AT)); // off = addr & 0x1FFFF & !align_mask
+            buf.push(mips_lui(AT, 0x0001));
+            buf.push(mips_ori(AT, AT, 0x8000));
+            buf.push(mips_sltu(AT, T9, AT));
+            let vram_ok = buf.len();
+            buf.push(mips_bne(AT, ZERO, 0));
+            buf.push(mips_nop());
+            buf.push(mips_addiu(T9, T9, i16::MIN)); // -0x8000
+            Self::patch_vec_branch_here(buf, vram_ok);
+            buf.push(mips_lw(AT, 24, A1)); // vram_ptr
+            buf.push(mips_addu(AT, AT, T9));
+            emit_st(buf, T8, AT); // store complete; $t8 now free!
+            buf.push(mips_srl(T9, T9, 12)); // page 0..23
+            buf.push(mips_ori(T8, ZERO, 1));
+            buf.push(mips_sllv(T8, T8, T9));
+            buf.push(mips_lw(AT, 32, A1)); // mem.vram_dirty_mask
+            buf.push(mips_or(AT, AT, T8));
+            buf.push(mips_sw(AT, 32, A1));
+            buf.push(mips_jr(RA));
+            buf.push(mips_ori(AT, ZERO, 0));
+
+            // 4. PRAM (region == 5, 16/32-bit)
+            Self::patch_vec_branch_here(buf, not_vram);
+            buf.push(mips_addiu(AT, T9, -5));
+            let not_pram = buf.len();
+            buf.push(mips_bne(AT, ZERO, 0));
+            buf.push(mips_nop());
+            buf.push(mips_lw(T9, 20, A1)); // pram_ptr
+            buf.push(mips_andi(AT, V1, 0x03FF & !align_mask));
+            buf.push(mips_addu(T9, T9, AT));
+            emit_st(buf, T8, T9);
+            buf.push(mips_jr(RA));
+            buf.push(mips_ori(AT, ZERO, 0));
+
+            // 5. OAM (region == 7, 16/32-bit)
+            Self::patch_vec_branch_here(buf, not_pram);
+            buf.push(mips_addiu(AT, T9, -7));
+            bails.push(buf.len());
+            buf.push(mips_bne(AT, ZERO, 0));
+            buf.push(mips_nop());
+            buf.push(mips_lw(T9, 28, A1)); // oam_ptr
+            buf.push(mips_andi(AT, V1, 0x03FF & !align_mask));
+            buf.push(mips_addu(T9, T9, AT));
+            emit_st(buf, T8, T9);
+            buf.push(mips_jr(RA));
+            buf.push(mips_ori(AT, ZERO, 0));
+        } else {
+            bails.push(not_ewram);
+        }
+
+        let bail_idx = buf.len();
+        for b in bails {
+            Self::patch_vec_branch(buf, b, bail_idx);
+        }
+        buf.push(mips_jr(RA));
+        buf.push(mips_ori(AT, ZERO, 1));
+    }
+
+    /// Emits the permanent position-independent MIPS Chained Runner Trampoline and all 8 shared
+    /// out-of-line memory stubs at `code_buf[0..trampoline_words]`:
+    /// `extern "C" fn(*mut CpuContext, *mut JitMemMap, *const LutEntry, i32) -> u32`
+    fn emit_trampoline_and_stubs(buf: &mut Vec<u32>) -> (usize, StubOffsets) {
         buf.clear();
-        const BAL_RA_IDX: i16 = 11;
-        const DISPATCH_IDX: i16 = 23;
-        const EXIT_IDX: i16 = 40;
 
-        // 0..12: O32 prologue + PIC load of $s2=&DISPATCH and $s3=&EXIT
-        buf.push(mips_addiu(SP, SP, -32)); // 0
-        buf.push(mips_sw(RA, 28, SP)); // 1
-        buf.push(mips_sw(S0, 0, SP)); // 2
-        buf.push(mips_sw(S1, 4, SP)); // 3
-        buf.push(mips_sw(S2, 8, SP)); // 4
-        buf.push(mips_sw(S3, 12, SP)); // 5
-        buf.push(mips_or(S0, A2, ZERO)); // 6: $s0 = lut_ptr
-        buf.push(mips_or(S1, A3, ZERO)); // 7: $s1 = initial_budget
-        buf.push(mips_or(V0, A3, ZERO)); // 8: $v0 = remaining_cycles
-        buf.push(mips_bgezal(ZERO, 1)); // 9: $ra = PC of index 11
-        buf.push(mips_nop()); // 10: delay slot
-        buf.push(mips_addiu(S2, RA, (DISPATCH_IDX - BAL_RA_IDX) * 4)); // 11: $s2 = &DISPATCH
-        buf.push(mips_addiu(S3, RA, (EXIT_IDX - BAL_RA_IDX) * 4)); // 12: $s3 = &EXIT
+        // PROLOGUE: O32 48-byte stack frame saving $s0..$s7, $fp, $ra
+        buf.push(mips_addiu(SP, SP, -48));
+        buf.push(mips_sw(RA, 44, SP));
+        buf.push(mips_sw(FP, 40, SP));
+        buf.push(mips_sw(S0, 0, SP));
+        buf.push(mips_sw(S1, 4, SP));
+        buf.push(mips_sw(S2, 8, SP));
+        buf.push(mips_sw(S3, 12, SP));
+        buf.push(mips_sw(S4, 16, SP));
+        buf.push(mips_sw(S5, 20, SP));
+        buf.push(mips_sw(S6, 24, SP));
+        buf.push(mips_sw(S7, 28, SP));
+        buf.push(mips_or(S0, A2, ZERO)); // $s0 = lut_ptr
+        buf.push(mips_or(S1, A3, ZERO)); // $s1 = initial_budget
+        buf.push(mips_or(V0, A3, ZERO)); // $v0 = remaining_cycles
+        buf.push(mips_bgezal(ZERO, 1)); // $ra = PC of next non-delay insn
+        buf.push(mips_nop());
 
-        // 13..22: Load live GBA r0..r7, CPSR, and initial PC ONCE
+        let bal_ra_idx = buf.len();
+        let patch_s2 = buf.len();
+        buf.push(mips_nop()); // addiu $s2, $ra, &DISPATCH
+        let patch_s3 = buf.len();
+        buf.push(mips_nop()); // addiu $s3, $ra, &EXIT
+        let patch_s4 = buf.len();
+        buf.push(mips_nop()); // addiu $s4, $ra, &STUB_LOAD_U32
+        let patch_s5 = buf.len();
+        buf.push(mips_nop()); // addiu $s5, $ra, &STUB_LOAD_U16
+        let patch_s6 = buf.len();
+        buf.push(mips_nop()); // addiu $s6, $ra, &STUB_STORE_U32
+        let patch_s7 = buf.len();
+        buf.push(mips_nop()); // addiu $s7, $ra, &STUB_STORE_U16
+        let patch_fp = buf.len();
+        buf.push(mips_nop()); // addiu $fp, $ra, &STUB_FP_BASE
+
+        // Load live GBA r0..r7, CPSR, and initial PC ONCE
         for r in 0..8usize {
-            buf.push(mips_lw(gba_low_reg(r), (r as i16) * 4, A0)); // 13..20
+            buf.push(mips_lw(gba_low_reg(r), (r as i16) * 4, A0));
         }
-        buf.push(mips_lw(A3, 64, A0)); // 21: $a3 = live CPSR
-        buf.push(mips_lw(A2, 60, A0)); // 22: $a2 = initial GBA PC
+        buf.push(mips_lw(A3, 64, A0)); // $a3 = live CPSR
+        buf.push(mips_lw(A2, 60, A0)); // $a2 = initial GBA PC
 
-        // 23..39: DISPATCH ($s2) — 17-word block-to-block chainer (Thumb + ARM unified!)
-        debug_assert_eq!(buf.len(), DISPATCH_IDX as usize);
-        buf.push(mips_blez(V0, EXIT_IDX - DISPATCH_IDX - 1)); // 23: budget <= 0 -> EXIT
-        buf.push(mips_andi(AT, A3, FLAG_T as u16)); // 24 (delay slot): CPSR & FLAG_T
-        buf.push(mips_sltiu(AT, AT, 1)); // 25: 1 if ARM, 0 if Thumb
-        buf.push(mips_or(V1, A2, AT)); // 26: tag = pc | is_arm
-        buf.push(mips_srl(AT, V1, 1)); // 27
-        buf.push(mips_srl(T8, V1, 13)); // 28
-        buf.push(mips_xor(AT, AT, T8)); // 29
-        buf.push(mips_srl(T8, V1, 22)); // 30: mix ROM/IWRAM region bits to avoid collisions
-        buf.push(mips_xor(AT, AT, T8)); // 31
-        buf.push(mips_andi(AT, AT, LOOKUP_TABLE_MASK as u16)); // 32: slot
-        buf.push(mips_sll(AT, AT, 3)); // 33: slot * 8
-        buf.push(mips_addu(AT, S0, AT)); // 34: &lut[slot]
-        buf.push(mips_lw(T8, 0, AT)); // 35: entry.tag
-        buf.push(mips_bne(T8, V1, EXIT_IDX - 36 - 1)); // 36: miss -> EXIT
-        buf.push(mips_lw(T9, 4, AT)); // 37 (delay slot): entry.target_ptr
-        buf.push(mips_jr(T9)); // 38: CHAIN!
-        buf.push(mips_nop()); // 39
+        // DISPATCH ($s2) — 17-word block-to-block chainer over 16,384-entry LUT (Thumb + ARM!)
+        let dispatch_idx = buf.len();
+        let disp_blez = buf.len();
+        buf.push(mips_blez(V0, 0)); // budget <= 0 -> EXIT
+        buf.push(mips_andi(AT, A3, FLAG_T as u16)); // delay slot
+        buf.push(mips_sltiu(AT, AT, 1)); // 1 if ARM, 0 if Thumb
+        buf.push(mips_or(V1, A2, AT)); // tag = pc | is_arm
+        buf.push(mips_srl(AT, V1, 1));
+        buf.push(mips_srl(T8, V1, 15));
+        buf.push(mips_xor(AT, AT, T8));
+        buf.push(mips_srl(T8, V1, 22));
+        buf.push(mips_xor(AT, AT, T8));
+        buf.push(mips_andi(AT, AT, LOOKUP_TABLE_MASK as u16));
+        buf.push(mips_sll(AT, AT, 3));
+        buf.push(mips_addu(AT, S0, AT));
+        buf.push(mips_lw(T8, 0, AT));
+        let disp_miss = buf.len();
+        buf.push(mips_bne(T8, V1, 0));
+        buf.push(mips_lw(T9, 4, AT)); // delay slot: entry.target_ptr
+        buf.push(mips_jr(T9));
+        buf.push(mips_nop());
 
-        // 40..57: EXIT ($s3) — flush live regs once & return cycles_consumed
-        debug_assert_eq!(buf.len(), EXIT_IDX as usize);
+        // EXIT ($s3) — flush live regs once & return cycles_consumed
+        let exit_idx = buf.len();
+        Self::patch_vec_branch(buf, disp_blez, exit_idx);
+        Self::patch_vec_branch(buf, disp_miss, exit_idx);
         for r in 0..8usize {
-            buf.push(mips_sw(gba_low_reg(r), (r as i16) * 4, A0)); // 38..45
+            buf.push(mips_sw(gba_low_reg(r), (r as i16) * 4, A0));
         }
-        buf.push(mips_sw(A2, 60, A0)); // 46: r[15] = current PC
-        buf.push(mips_sw(A3, 64, A0)); // 47: CPSR
-        buf.push(mips_subu(V0, S1, V0)); // 48: cycles_consumed = initial - remaining
-        buf.push(mips_lw(S0, 0, SP)); // 49
-        buf.push(mips_lw(S1, 4, SP)); // 50
-        buf.push(mips_lw(S2, 8, SP)); // 51
-        buf.push(mips_lw(S3, 12, SP)); // 52
-        buf.push(mips_lw(RA, 28, SP)); // 53
-        buf.push(mips_jr(RA)); // 54
-        buf.push(mips_addiu(SP, SP, 32)); // 55 (delay slot)
+        buf.push(mips_sw(A2, 60, A0));
+        buf.push(mips_sw(A3, 64, A0));
+        buf.push(mips_subu(V0, S1, V0));
+        buf.push(mips_lw(S0, 0, SP));
+        buf.push(mips_lw(S1, 4, SP));
+        buf.push(mips_lw(S2, 8, SP));
+        buf.push(mips_lw(S3, 12, SP));
+        buf.push(mips_lw(S4, 16, SP));
+        buf.push(mips_lw(S5, 20, SP));
+        buf.push(mips_lw(S6, 24, SP));
+        buf.push(mips_lw(S7, 28, SP));
+        buf.push(mips_lw(FP, 40, SP));
+        buf.push(mips_lw(RA, 44, SP));
+        buf.push(mips_jr(RA));
+        buf.push(mips_addiu(SP, SP, 48));
 
-        while buf.len() < TRAMPOLINE_WORDS {
+        // Direct-register shared memory stubs ($s4..$s7)
+        let load_u32_idx = buf.len();
+        Self::emit_shared_load_stub(buf, 4);
+        let load_u16_idx = buf.len();
+        Self::emit_shared_load_stub(buf, 2);
+        let store_u32_idx = buf.len();
+        Self::emit_shared_store_stub(buf, 4);
+        let store_u16_idx = buf.len();
+        Self::emit_shared_store_stub(buf, 2);
+
+        // Secondary shared memory stubs addressed off $fp
+        let fp_base_idx = buf.len();
+        let load_u8_idx = buf.len();
+        Self::emit_shared_load_stub(buf, 1);
+        let load_s8_idx = buf.len();
+        Self::emit_shared_load_stub(buf, 0x81);
+        let load_s16_idx = buf.len();
+        Self::emit_shared_load_stub(buf, 0x82);
+        let store_u8_idx = buf.len();
+        Self::emit_shared_store_stub(buf, 1);
+
+        // Patch PIC register setup in prologue
+        let pic_off =
+            |target: usize| -> i16 { ((target as isize - bal_ra_idx as isize) * 4) as i16 };
+        buf[patch_s2] = mips_addiu(S2, RA, pic_off(dispatch_idx));
+        buf[patch_s3] = mips_addiu(S3, RA, pic_off(exit_idx));
+        buf[patch_s4] = mips_addiu(S4, RA, pic_off(load_u32_idx));
+        buf[patch_s5] = mips_addiu(S5, RA, pic_off(load_u16_idx));
+        buf[patch_s6] = mips_addiu(S6, RA, pic_off(store_u32_idx));
+        buf[patch_s7] = mips_addiu(S7, RA, pic_off(store_u16_idx));
+        buf[patch_fp] = mips_addiu(FP, RA, pic_off(fp_base_idx));
+
+        while (buf.len() & 15) != 0 {
             buf.push(mips_nop());
         }
+        debug_assert!(buf.len() <= MAX_TRAMPOLINE_WORDS);
+        let stubs = StubOffsets {
+            fp_off_load_u8: ((load_u8_idx - fp_base_idx) * 4) as i16,
+            fp_off_load_s8: ((load_s8_idx - fp_base_idx) * 4) as i16,
+            fp_off_load_s16: ((load_s16_idx - fp_base_idx) * 4) as i16,
+            fp_off_store_u8: ((store_u8_idx - fp_base_idx) * 4) as i16,
+        };
+        (buf.len(), stubs)
     }
 
     #[inline(always)]
@@ -949,7 +1353,7 @@ impl MipsDynarec {
 
     #[inline(always)]
     fn hash_slot(tag: u32) -> usize {
-        (((tag >> 1) ^ (tag >> 13) ^ (tag >> 22)) as usize) & LOOKUP_TABLE_MASK
+        (((tag >> 1) ^ (tag >> 15) ^ (tag >> 22)) as usize) & LOOKUP_TABLE_MASK
     }
 
     #[inline(always)]
@@ -1215,97 +1619,40 @@ impl MipsDynarec {
         }
     }
 
-    /// Emits inline fast-path memory load (`addr` in `V1`, result stored into `dst_reg`).
-    /// Does NOT touch `$a2`, so ARM callers may pass `dst_reg == A2` for `r8..r14`.
+    /// Emits a compact 5-6 word call to the shared out-of-line memory load stub (`addr` in `V1`,
+    /// result into `dst_reg`). Preserves `V1` and `$a2`!
     fn emit_fast_load(
         out: &mut EmittedBuf,
+        stubs: StubOffsets,
         dst_reg: u32,
         width: u8, // 1=u8, 2=u16, 4=u32, 0x81=i8, 0x82=i16
         bail_branches: &mut Vec<usize>,
     ) {
-        let align_mask = match width & 0x0F {
-            4 => 3u16,
-            2 => 1u16,
-            _ => 0u16,
-        };
-        if align_mask != 0 {
-            out.push(mips_andi(AT, V1, align_mask));
-            bail_branches.push(out.len());
-            out.push(mips_bne(AT, ZERO, 0));
-            out.push(mips_nop());
-        }
-
-        out.push(mips_srl(T8, V1, 24));
-
-        // 1. IWRAM (region == 3)
-        out.push(mips_addiu(AT, T8, -3));
-        let not_iwram = out.len();
-        out.push(mips_bne(AT, ZERO, 0));
-        out.push(mips_nop());
-        out.push(mips_lw(T9, 12, A1)); // iwram_ptr
-        out.push(mips_andi(AT, V1, 0x7FFF));
-        out.push(mips_addu(AT, T9, AT));
-        Self::emit_load_insn(out, dst_reg, AT, width);
-        let done_from_iwram = out.len();
-        out.push(mips_beq(ZERO, ZERO, 0));
-        out.push(mips_nop());
-
-        // 2. EWRAM (region == 2)
-        out.patch_branch(not_iwram, out.len());
-        out.push(mips_addiu(AT, T8, -2));
-        let not_ewram = out.len();
-        out.push(mips_bne(AT, ZERO, 0));
-        out.push(mips_nop());
-        out.push(mips_lw(T9, 8, A1)); // ewram_ptr
-        out.push(mips_lui(AT, 0x0003));
-        out.push(mips_ori(AT, AT, 0xFFFF));
-        out.push(mips_and(AT, V1, AT));
-        out.push(mips_addu(AT, T9, AT));
-        Self::emit_load_insn(out, dst_reg, AT, width);
-        let done_from_ewram = out.len();
-        out.push(mips_beq(ZERO, ZERO, 0));
-        out.push(mips_nop());
-
-        // 3. ROM (region == 8 or 9, rom_ptr != null, off >= 0x100, off + 3 < rom_len)
-        out.patch_branch(not_ewram, out.len());
-        out.push(mips_addiu(AT, T8, -8));
-        out.push(mips_sltiu(AT, AT, 2));
-        bail_branches.push(out.len());
-        out.push(mips_beq(AT, ZERO, 0));
-        out.push(mips_nop());
-        out.push(mips_lw(T9, 0, A1)); // rom_ptr
-        bail_branches.push(out.len());
-        out.push(mips_beq(T9, ZERO, 0));
-        out.push(mips_nop());
-        out.push(mips_lui(AT, 0x01FF));
-        out.push(mips_ori(AT, AT, 0xFFFF));
-        out.push(mips_and(T8, V1, AT));
-        out.push(mips_sltiu(AT, T8, 0x0100));
-        bail_branches.push(out.len());
-        out.push(mips_bne(AT, ZERO, 0));
-        out.push(mips_nop());
-        out.push(mips_lw(AT, 4, A1)); // rom_len
-        out.push(mips_addiu(AT, AT, -3));
-        out.push(mips_sltu(AT, T8, AT));
-        bail_branches.push(out.len());
-        out.push(mips_beq(AT, ZERO, 0));
-        out.push(mips_nop());
-        out.push(mips_addu(AT, T9, T8));
-        Self::emit_load_insn(out, dst_reg, AT, width);
-
-        let done_idx = out.len();
-        out.patch_branch(done_from_iwram, done_idx);
-        out.patch_branch(done_from_ewram, done_idx);
-    }
-
-    #[inline]
-    fn emit_load_insn(out: &mut EmittedBuf, dst_reg: u32, ptr_reg: u32, width: u8) {
         match width {
-            1 => out.push(mips_lbu(dst_reg, 0, ptr_reg)),
-            2 => out.push(mips_lhu(dst_reg, 0, ptr_reg)),
-            4 => out.push(mips_lw(dst_reg, 0, ptr_reg)),
-            0x81 => out.push(mips_lb(dst_reg, 0, ptr_reg)),
-            _ => out.push(mips_lh(dst_reg, 0, ptr_reg)),
+            4 => {
+                out.push(mips_jalr(RA, S4));
+                out.push(mips_nop());
+            }
+            2 => {
+                out.push(mips_jalr(RA, S5));
+                out.push(mips_nop());
+            }
+            _ => {
+                let off = match width {
+                    1 => stubs.fp_off_load_u8,
+                    0x81 => stubs.fp_off_load_s8,
+                    _ => stubs.fp_off_load_s16,
+                };
+                out.push(mips_addiu(T9, FP, off));
+                out.push(mips_jalr(RA, T9));
+                out.push(mips_nop());
+            }
+        }
+        bail_branches.push(out.len());
+        out.push(mips_bne(AT, ZERO, 0));
+        out.push(mips_nop());
+        if dst_reg != T8 {
+            out.push(mips_or(dst_reg, T8, ZERO));
         }
     }
 
@@ -1325,63 +1672,33 @@ impl MipsDynarec {
         out.patch_branch(no_code, out.len());
     }
 
-    /// Emits inline fast-path memory store (`addr` in `V1`, value in `src_reg`).
-    /// Does NOT touch `$a2`, so ARM callers may pass `src_reg == A2` for `r8..r14`.
+    /// Emits a compact 4-5 word call to the shared out-of-line memory store stub (`addr` in `V1`,
+    /// value in `src_reg`). Preserves `V1` and `$a2`!
     fn emit_fast_store(
         out: &mut EmittedBuf,
+        stubs: StubOffsets,
         src_reg: u32,
         width: u8, // 1, 2, 4
         bail_branches: &mut Vec<usize>,
     ) {
-        let align_mask = match width {
-            4 => 3u16,
-            2 => 1u16,
-            _ => 0u16,
-        };
-        let aligned_v1 = align_mask != 0;
-        out.push(mips_srl(T8, V1, 24));
-
-        // 1. IWRAM (region == 3) with 1 KB code-page SMC guard
-        out.push(mips_addiu(AT, T8, -3));
-        let not_iwram = out.len();
-        out.push(mips_bne(AT, ZERO, 0));
-        out.push(mips_nop());
-        Self::emit_iwram_smc_guard(out, V1, bail_branches);
-        out.push(mips_lw(T9, 12, A1)); // iwram_ptr
-        out.push(mips_andi(AT, V1, 0x7FFF & !align_mask));
-        out.push(mips_addu(AT, T9, AT));
-        Self::emit_store_insn(out, src_reg, AT, width);
-        let done_from_iwram = out.len();
-        out.push(mips_beq(ZERO, ZERO, 0));
-        out.push(mips_nop());
-
-        // 2. EWRAM (region == 2)
-        out.patch_branch(not_iwram, out.len());
-        out.push(mips_addiu(AT, T8, -2));
+        match width {
+            4 => {
+                out.push(mips_jalr(RA, S6));
+                out.push(mips_or(T8, src_reg, ZERO)); // delay slot: value in $t8
+            }
+            2 => {
+                out.push(mips_jalr(RA, S7));
+                out.push(mips_or(T8, src_reg, ZERO));
+            }
+            _ => {
+                out.push(mips_addiu(T9, FP, stubs.fp_off_store_u8));
+                out.push(mips_jalr(RA, T9));
+                out.push(mips_or(T8, src_reg, ZERO));
+            }
+        }
         bail_branches.push(out.len());
         out.push(mips_bne(AT, ZERO, 0));
         out.push(mips_nop());
-        out.push(mips_lw(T9, 8, A1)); // ewram_ptr
-        out.push(mips_lui(AT, 0x0003));
-        out.push(mips_ori(
-            AT,
-            AT,
-            if aligned_v1 { !align_mask } else { 0xFFFF },
-        ));
-        out.push(mips_and(AT, V1, AT));
-        out.push(mips_addu(AT, T9, AT));
-        Self::emit_store_insn(out, src_reg, AT, width);
-
-        out.patch_branch(done_from_iwram, out.len());
-    }
-
-    #[inline]
-    fn emit_store_insn(out: &mut EmittedBuf, src_reg: u32, ptr_reg: u32, width: u8) {
-        match width {
-            1 => out.push(mips_sb(src_reg, 0, ptr_reg)),
-            2 => out.push(mips_sh(src_reg, 0, ptr_reg)),
-            _ => out.push(mips_sw(src_reg, 0, ptr_reg)),
-        }
     }
 
     /// Commits a compiled block into `code_buf`, `lookup_table`, and `native_lut`.
@@ -1395,7 +1712,7 @@ impl MipsDynarec {
     ) -> Option<CompiledBlock> {
         let tag = make_block_tag(gba_pc, is_thumb);
         let slot = Self::hash_slot(tag);
-        if out.overflowed || out.len() + TRAMPOLINE_WORDS > self.capacity_words {
+        if out.overflowed || out.len() + self.trampoline_words > self.capacity_words {
             self.rejected_tags[slot] = tag;
             return None;
         }
@@ -1737,6 +2054,106 @@ impl MipsDynarec {
                                 out.push(mips_xor(rd, rd, rs));
                                 Self::emit_update_nz_live(&mut out, rd, live_fl);
                             }
+                            0x2 | 0x3 | 0x4 | 0x7 => {
+                                // Variable register shift: LSL(2), LSR(3), ASR(4), ROR(7)
+                                let sh_op = (op >> 6) & 0xF;
+                                let need_c = (live_fl & FL_C) != 0;
+                                out.push(mips_or(T8, rd, ZERO)); // val
+                                out.push(mips_andi(T9, rs, 0xFF)); // shift = Rs & 0xFF
+                                if need_c {
+                                    out.push(mips_srl(A2, A3, 29)); // old C in bit 0
+                                }
+                                let is_zero = out.len();
+                                out.push(mips_beq(T9, ZERO, 0));
+                                out.push(mips_nop());
+
+                                if sh_op == 0x7 {
+                                    // ROR: sh != 0
+                                    out.push(mips_andi(T9, T9, 31));
+                                    let rot0 = out.len();
+                                    out.push(mips_beq(T9, ZERO, 0));
+                                    out.push(mips_nop());
+                                    out.push(mips_srlv(V1, T8, T9));
+                                    out.push(mips_ori(AT, ZERO, 32));
+                                    out.push(mips_subu(AT, AT, T9));
+                                    out.push(mips_sllv(T8, T8, AT));
+                                    out.push(mips_or(T8, V1, T8));
+                                    out.patch_branch(rot0, out.len());
+                                    if need_c {
+                                        out.push(mips_srl(A2, T8, 31));
+                                    }
+                                } else {
+                                    out.push(mips_sltiu(AT, T9, 32));
+                                    let ge32 = out.len();
+                                    out.push(mips_beq(AT, ZERO, 0));
+                                    out.push(mips_nop());
+                                    // 1 <= sh < 32
+                                    match sh_op {
+                                        0x2 => {
+                                            if need_c {
+                                                out.push(mips_ori(AT, ZERO, 32));
+                                                out.push(mips_subu(AT, AT, T9));
+                                                out.push(mips_srlv(A2, T8, AT));
+                                            }
+                                            out.push(mips_sllv(T8, T8, T9));
+                                        }
+                                        0x3 => {
+                                            if need_c {
+                                                out.push(mips_addiu(AT, T9, -1));
+                                                out.push(mips_srlv(A2, T8, AT));
+                                            }
+                                            out.push(mips_srlv(T8, T8, T9));
+                                        }
+                                        _ => {
+                                            if need_c {
+                                                out.push(mips_addiu(AT, T9, -1));
+                                                out.push(mips_srlv(A2, T8, AT));
+                                            }
+                                            out.push(mips_srav(T8, T8, T9));
+                                        }
+                                    }
+                                    let done_lt32 = out.len();
+                                    out.push(mips_beq(ZERO, ZERO, 0));
+                                    out.push(mips_nop());
+
+                                    // sh >= 32
+                                    out.patch_branch(ge32, out.len());
+                                    if sh_op == 0x4 {
+                                        if need_c {
+                                            out.push(mips_srl(A2, T8, 31));
+                                        }
+                                        out.push(mips_sra(T8, T8, 31));
+                                    } else {
+                                        out.push(mips_addiu(AT, T9, -32));
+                                        let gt32 = out.len();
+                                        out.push(mips_bne(AT, ZERO, 0));
+                                        out.push(mips_nop());
+                                        // sh == 32
+                                        if need_c {
+                                            if sh_op == 0x2 {
+                                                out.push(mips_andi(A2, T8, 1));
+                                            } else {
+                                                out.push(mips_srl(A2, T8, 31));
+                                            }
+                                        }
+                                        out.push(mips_ori(T8, ZERO, 0));
+                                        let done_eq32 = out.len();
+                                        out.push(mips_beq(ZERO, ZERO, 0));
+                                        out.push(mips_nop());
+                                        // sh > 32
+                                        out.patch_branch(gt32, out.len());
+                                        if need_c {
+                                            out.push(mips_ori(A2, ZERO, 0));
+                                        }
+                                        out.push(mips_ori(T8, ZERO, 0));
+                                        out.patch_branch(done_eq32, out.len());
+                                    }
+                                    out.patch_branch(done_lt32, out.len());
+                                }
+                                out.patch_branch(is_zero, out.len());
+                                out.push(mips_or(rd, T8, ZERO));
+                                Self::emit_update_nzc_live(&mut out, rd, A2, live_fl);
+                            }
                             0x5 => {
                                 out.push(mips_srl(AT, A3, 29));
                                 out.push(mips_andi(AT, AT, 1));
@@ -1861,7 +2278,16 @@ impl MipsDynarec {
                         }
                         match (op >> 8) & 3 {
                             0 => {
-                                if rd_i < 8 {
+                                if rd_i == 15 {
+                                    // ADD pc, Rs (GCC Thumb switch jump table!) -> chain via $s2
+                                    Self::emit_li32(&mut out, T8, pc4);
+                                    out.push(mips_addu(A2, T8, T9));
+                                    out.push(mips_addiu(AT, ZERO, -2));
+                                    out.push(mips_and(A2, A2, AT));
+                                    out.push(mips_jr(S2));
+                                    out.push(mips_addiu(V0, V0, -(s.cycles as i16)));
+                                    fell_through = false;
+                                } else if rd_i < 8 {
                                     out.push(mips_addu(gba_low_reg(rd_i), gba_low_reg(rd_i), T9));
                                 } else {
                                     out.push(mips_lw(T8, (rd_i as i16) * 4, A0));
@@ -1883,7 +2309,14 @@ impl MipsDynarec {
                                 }
                             }
                             2 => {
-                                if rd_i < 8 {
+                                if rd_i == 15 {
+                                    // MOV pc, Rs (computed branch / return!) -> chain via $s2
+                                    out.push(mips_addiu(AT, ZERO, -2));
+                                    out.push(mips_and(A2, T9, AT));
+                                    out.push(mips_jr(S2));
+                                    out.push(mips_addiu(V0, V0, -(s.cycles as i16)));
+                                    fell_through = false;
+                                } else if rd_i < 8 {
                                     out.push(mips_or(gba_low_reg(rd_i), T9, ZERO));
                                 } else {
                                     out.push(mips_sw(T9, (rd_i as i16) * 4, A0));
@@ -1932,14 +2365,30 @@ impl MipsDynarec {
                         let ro = gba_low_reg(((op >> 6) & 7) as usize);
                         out.push(mips_addu(V1, rb, ro));
                         match (op >> 9) & 7 {
-                            0b000 => Self::emit_fast_store(&mut out, rd, 4, &mut op_bails),
-                            0b001 => Self::emit_fast_store(&mut out, rd, 2, &mut op_bails),
-                            0b010 => Self::emit_fast_store(&mut out, rd, 1, &mut op_bails),
-                            0b011 => Self::emit_fast_load(&mut out, rd, 0x81, &mut op_bails),
-                            0b100 => Self::emit_fast_load(&mut out, rd, 4, &mut op_bails),
-                            0b101 => Self::emit_fast_load(&mut out, rd, 2, &mut op_bails),
-                            0b110 => Self::emit_fast_load(&mut out, rd, 1, &mut op_bails),
-                            _ => Self::emit_fast_load(&mut out, rd, 0x82, &mut op_bails),
+                            0b000 => {
+                                Self::emit_fast_store(&mut out, self.stubs, rd, 4, &mut op_bails)
+                            }
+                            0b001 => {
+                                Self::emit_fast_store(&mut out, self.stubs, rd, 2, &mut op_bails)
+                            }
+                            0b010 => {
+                                Self::emit_fast_store(&mut out, self.stubs, rd, 1, &mut op_bails)
+                            }
+                            0b011 => {
+                                Self::emit_fast_load(&mut out, self.stubs, rd, 0x81, &mut op_bails)
+                            }
+                            0b100 => {
+                                Self::emit_fast_load(&mut out, self.stubs, rd, 4, &mut op_bails)
+                            }
+                            0b101 => {
+                                Self::emit_fast_load(&mut out, self.stubs, rd, 2, &mut op_bails)
+                            }
+                            0b110 => {
+                                Self::emit_fast_load(&mut out, self.stubs, rd, 1, &mut op_bails)
+                            }
+                            _ => {
+                                Self::emit_fast_load(&mut out, self.stubs, rd, 0x82, &mut op_bails)
+                            }
                         }
                     }
                 }
@@ -1953,9 +2402,9 @@ impl MipsDynarec {
                     out.push(mips_addiu(V1, rb, if byte { off } else { off << 2 }));
                     let w = if byte { 1 } else { 4 };
                     if load {
-                        Self::emit_fast_load(&mut out, rd, w, &mut op_bails);
+                        Self::emit_fast_load(&mut out, self.stubs, rd, w, &mut op_bails);
                     } else {
-                        Self::emit_fast_store(&mut out, rd, w, &mut op_bails);
+                        Self::emit_fast_store(&mut out, self.stubs, rd, w, &mut op_bails);
                     }
                 }
                 // Format 10 & 11: Halfword & SP-relative load/store
@@ -1967,9 +2416,9 @@ impl MipsDynarec {
                         let off = (((op >> 6) & 0x1F) as i16) << 1;
                         out.push(mips_addiu(V1, rb, off));
                         if load {
-                            Self::emit_fast_load(&mut out, rd, 2, &mut op_bails);
+                            Self::emit_fast_load(&mut out, self.stubs, rd, 2, &mut op_bails);
                         } else {
-                            Self::emit_fast_store(&mut out, rd, 2, &mut op_bails);
+                            Self::emit_fast_store(&mut out, self.stubs, rd, 2, &mut op_bails);
                         }
                     } else {
                         let rd = gba_low_reg(((op >> 8) & 7) as usize);
@@ -1977,9 +2426,9 @@ impl MipsDynarec {
                         out.push(mips_lw(V1, 52, A0));
                         out.push(mips_addiu(V1, V1, off));
                         if load {
-                            Self::emit_fast_load(&mut out, rd, 4, &mut op_bails);
+                            Self::emit_fast_load(&mut out, self.stubs, rd, 4, &mut op_bails);
                         } else {
-                            Self::emit_fast_store(&mut out, rd, 4, &mut op_bails);
+                            Self::emit_fast_store(&mut out, self.stubs, rd, 4, &mut op_bails);
                         }
                     }
                 }
@@ -2705,6 +3154,53 @@ impl MipsDynarec {
                         Self::emit_update_nz_live(&mut out, V1, live_fl);
                     }
                 }
+                ArmKind::MulLong => {
+                    let signed = (op & (1 << 22)) != 0;
+                    let acc = (op & (1 << 21)) != 0;
+                    let set_flags = (op & (1 << 20)) != 0;
+                    let rd_hi = ((op >> 16) & 0xF) as usize;
+                    let rd_lo = ((op >> 12) & 0xF) as usize;
+                    let rs = ((op >> 8) & 0xF) as usize;
+                    let rm = (op & 0xF) as usize;
+                    Self::emit_arm_get_reg(&mut out, rm, T8, pc8);
+                    Self::emit_arm_get_reg(&mut out, rs, T9, pc8);
+                    if signed {
+                        out.push(mips_mult(T8, T9));
+                    } else {
+                        out.push(mips_multu(T8, T9));
+                    }
+                    out.push(mips_mflo(V1));
+                    out.push(mips_mfhi(A2));
+                    if acc {
+                        Self::emit_arm_get_reg(&mut out, rd_lo, T8, pc8);
+                        out.push(mips_addu(V1, V1, T8));
+                        out.push(mips_sltu(AT, V1, T8)); // carry from low 32-bit add
+                        Self::emit_arm_get_reg(&mut out, rd_hi, T9, pc8);
+                        out.push(mips_addu(A2, A2, T9));
+                        out.push(mips_addu(A2, A2, AT));
+                    }
+                    Self::emit_arm_put_reg(&mut out, rd_lo, V1);
+                    Self::emit_arm_put_reg(&mut out, rd_hi, A2);
+                    if set_flags && (live_fl & FL_NZ) != 0 {
+                        let mask = live_fl & FL_NZ;
+                        let clear_hi: u16 = !(if (mask & FL_N) != 0 { 0x8000 } else { 0 })
+                            & !(if (mask & FL_Z) != 0 { 0x4000 } else { 0 });
+                        out.push(mips_lui(AT, clear_hi));
+                        out.push(mips_ori(AT, AT, 0xFFFF));
+                        out.push(mips_and(A3, A3, AT));
+                        if (mask & FL_N) != 0 {
+                            out.push(mips_lui(AT, 0x8000));
+                            out.push(mips_and(AT, A2, AT));
+                            out.push(mips_or(A3, A3, AT));
+                        }
+                        if (mask & FL_Z) != 0 {
+                            out.push(mips_or(T8, V1, A2));
+                            out.push(mips_sltiu(AT, T8, 1));
+                            out.push(mips_sll(AT, AT, 30));
+                            out.push(mips_or(A3, A3, AT));
+                        }
+                    }
+                }
                 ArmKind::SingleXfer => {
                     let reg_off = (op & (1 << 25)) != 0;
                     let pre = (op & (1 << 24)) != 0;
@@ -2743,7 +3239,7 @@ impl MipsDynarec {
                     let w = if byte { 1 } else { 4 };
                     if load {
                         let dst_reg = if rd < 8 { gba_low_reg(rd) } else { A2 };
-                        Self::emit_fast_load(&mut out, dst_reg, w, &mut op_bails);
+                        Self::emit_fast_load(&mut out, self.stubs, dst_reg, w, &mut op_bails);
                         if rd >= 8 {
                             Self::emit_arm_put_reg(&mut out, rd, A2);
                         }
@@ -2754,7 +3250,7 @@ impl MipsDynarec {
                             Self::emit_arm_get_reg(&mut out, rd, A2, pc8);
                             A2
                         };
-                        Self::emit_fast_store(&mut out, src_reg, w, &mut op_bails);
+                        Self::emit_fast_store(&mut out, self.stubs, src_reg, w, &mut op_bails);
                     }
 
                     // Deferred writeback AFTER memory access succeeded (100% bailout-safe!)
@@ -2821,7 +3317,7 @@ impl MipsDynarec {
                             _ => 0x82u8, // LDRSH
                         };
                         let dst_reg = if rd < 8 { gba_low_reg(rd) } else { A2 };
-                        Self::emit_fast_load(&mut out, dst_reg, w, &mut op_bails);
+                        Self::emit_fast_load(&mut out, self.stubs, dst_reg, w, &mut op_bails);
                         if rd >= 8 {
                             Self::emit_arm_put_reg(&mut out, rd, A2);
                         }
@@ -2832,7 +3328,7 @@ impl MipsDynarec {
                             Self::emit_arm_get_reg(&mut out, rd, A2, pc8);
                             A2
                         };
-                        Self::emit_fast_store(&mut out, src_reg, 2, &mut op_bails);
+                        Self::emit_fast_store(&mut out, self.stubs, src_reg, 2, &mut op_bails);
                     }
 
                     let do_wb = (!pre || writeback) && (!load || rn != rd);
@@ -2852,6 +3348,126 @@ impl MipsDynarec {
                                 out.push(mips_subu(V1, V1, T9));
                             }
                             Self::emit_arm_put_reg(&mut out, rn, V1);
+                        }
+                    }
+                }
+                ArmKind::BlockXfer => {
+                    // ARM32 LDM / STM (DA/IA/DB/IB) on aligned IWRAM or EWRAM (with SMC guard on STM)
+                    let pre = (op & (1 << 24)) != 0;
+                    let up = (op & (1 << 23)) != 0;
+                    let writeback = (op & (1 << 21)) != 0;
+                    let load = (op & (1 << 20)) != 0;
+                    let rn = ((op >> 16) & 0xF) as usize;
+                    let rlist = op & 0xFFFF;
+                    let count = rlist.count_ones();
+                    let bytes = (count * 4) as i16;
+                    let start_delta: i16 = if up {
+                        if pre { 4 } else { 0 }
+                    } else if pre {
+                        -bytes
+                    } else {
+                        -bytes + 4
+                    };
+                    let load_pc = load && (rlist & (1 << 15)) != 0;
+
+                    Self::emit_arm_get_reg(&mut out, rn, V1, pc8);
+                    if start_delta != 0 {
+                        out.push(mips_addiu(V1, V1, start_delta));
+                    }
+                    out.push(mips_andi(AT, V1, 3));
+                    op_bails.push(out.len());
+                    out.push(mips_bne(AT, ZERO, 0));
+                    out.push(mips_nop());
+                    out.push(mips_srl(T8, V1, 24));
+
+                    // IWRAM (region == 3)
+                    out.push(mips_addiu(AT, T8, -3));
+                    let not_iwram = out.len();
+                    out.push(mips_bne(AT, ZERO, 0));
+                    out.push(mips_nop());
+                    out.push(mips_andi(T8, V1, 0x7FFF));
+                    out.push(mips_sltiu(AT, T8, 0x8000u16.saturating_sub(bytes as u16)));
+                    op_bails.push(out.len());
+                    out.push(mips_beq(AT, ZERO, 0));
+                    out.push(mips_nop());
+                    if !load {
+                        Self::emit_iwram_smc_guard(&mut out, V1, &mut op_bails);
+                        if bytes > 4 {
+                            out.push(mips_addiu(A2, V1, bytes - 4));
+                            Self::emit_iwram_smc_guard(&mut out, A2, &mut op_bails);
+                        }
+                    }
+                    out.push(mips_lw(T9, 12, A1)); // iwram_ptr
+                    out.push(mips_addu(T9, T9, T8));
+                    let got_ptr = out.len();
+                    out.push(mips_beq(ZERO, ZERO, 0));
+                    out.push(mips_nop());
+
+                    // EWRAM (region == 2)
+                    out.patch_branch(not_iwram, out.len());
+                    out.push(mips_addiu(AT, T8, -2));
+                    op_bails.push(out.len());
+                    out.push(mips_bne(AT, ZERO, 0));
+                    out.push(mips_nop());
+                    out.push(mips_lui(AT, 0x0003));
+                    out.push(mips_ori(AT, AT, 0xFFFF));
+                    out.push(mips_and(T8, V1, AT));
+                    out.push(mips_lui(AT, 0x0004));
+                    out.push(mips_addiu(AT, AT, -bytes));
+                    out.push(mips_sltu(AT, T8, AT));
+                    op_bails.push(out.len());
+                    out.push(mips_beq(AT, ZERO, 0));
+                    out.push(mips_nop());
+                    out.push(mips_lw(T9, 8, A1)); // ewram_ptr
+                    out.push(mips_addu(T9, T9, T8));
+
+                    out.patch_branch(got_ptr, out.len());
+                    let mut off = 0i16;
+                    if load {
+                        for reg in 0..15usize {
+                            if (rlist & (1 << reg)) != 0 {
+                                if reg < 8 {
+                                    out.push(mips_lw(gba_low_reg(reg), off, T9));
+                                } else {
+                                    out.push(mips_lw(T8, off, T9));
+                                    out.push(mips_sw(T8, (reg as i16) * 4, A0));
+                                }
+                                off += 4;
+                            }
+                        }
+                        if load_pc {
+                            out.push(mips_lw(A2, off, T9));
+                            out.push(mips_addiu(AT, ZERO, -4));
+                            out.push(mips_and(A2, A2, AT));
+                        }
+                        if writeback && (rlist & (1 << rn)) == 0 {
+                            Self::emit_arm_get_reg(&mut out, rn, T8, pc8);
+                            out.push(mips_addiu(T8, T8, if up { bytes } else { -bytes }));
+                            Self::emit_arm_put_reg(&mut out, rn, T8);
+                        }
+                        if load_pc {
+                            out.push(mips_jr(S2));
+                            out.push(mips_addiu(V0, V0, -(s.cycles as i16)));
+                            if s.cond == 0xE {
+                                fell_through = false;
+                            }
+                        }
+                    } else {
+                        for reg in 0..15usize {
+                            if (rlist & (1 << reg)) != 0 {
+                                if reg < 8 {
+                                    out.push(mips_sw(gba_low_reg(reg), off, T9));
+                                } else {
+                                    out.push(mips_lw(T8, (reg as i16) * 4, A0));
+                                    out.push(mips_sw(T8, off, T9));
+                                }
+                                off += 4;
+                            }
+                        }
+                        if writeback {
+                            Self::emit_arm_get_reg(&mut out, rn, T8, pc8);
+                            out.push(mips_addiu(T8, T8, if up { bytes } else { -bytes }));
+                            Self::emit_arm_put_reg(&mut out, rn, T8);
                         }
                     }
                 }
@@ -3064,9 +3680,10 @@ impl MipsDynarec {
         self.lookup_table.fill(None);
         self.native_lut.fill(LutEntry::EMPTY);
         self.rejected_tags.fill(u32::MAX);
-        self.code_buf.truncate(TRAMPOLINE_WORDS);
+        self.code_buf.truncate(self.trampoline_words);
         self.iwram_code_mask = 0;
         self.has_iwram_blocks = false;
+        self.cache_wraps = self.cache_wraps.wrapping_add(1);
         self.cache_flushed_since_sync = true;
     }
 
@@ -3080,12 +3697,12 @@ impl MipsDynarec {
     pub unsafe fn execute_chained_psp(
         &mut self,
         ctx: &mut CpuContext,
-        mem: &JitMemMap,
+        mem: &mut JitMemMap,
         cycles_budget: i32,
     ) -> u32 {
         let entry: unsafe extern "C" fn(
             *mut CpuContext,
-            *const JitMemMap,
+            *mut JitMemMap,
             *const LutEntry,
             i32,
         ) -> u32 = unsafe { core::mem::transmute(self.code_buf.as_ptr()) };
@@ -3093,17 +3710,14 @@ impl MipsDynarec {
         unsafe {
             entry(
                 ctx as *mut CpuContext,
-                mem as *const JitMemMap,
+                mem as *mut JitMemMap,
                 self.native_lut.as_ptr(),
                 cycles_budget,
             )
         }
     }
 
-    /// Host reference MIPS R4000 / Allegrex simulator that executes the EXACT emitted
-    /// Chained Trampoline (`code_buf[0..TRAMPOLINE_WORDS]`), `DISPATCH` LUT chaining,
-    /// all compiled Thumb & ARM blocks, and `EXIT` stub with full branch delay slots and
-    /// O32 ABI stack/callee-saved verification!
+    /// Convenience host runner returning GBA cycles consumed.
     #[cfg(not(target_os = "psp"))]
     pub fn verify_run_chained(
         &self,
@@ -3111,11 +3725,28 @@ impl MipsDynarec {
         mem: Option<&mut JitMemMap>,
         cycles_budget: i32,
     ) -> u32 {
+        self.verify_run_chained_counted(ctx, mem, cycles_budget).0
+    }
+
+    /// Host reference MIPS R4000 / Allegrex simulator that executes the EXACT emitted
+    /// Chained Trampoline, shared memory stubs, `DISPATCH` LUT chaining, all compiled Thumb &
+    /// ARM blocks, and `EXIT` stub with full branch delay slots and O32 ABI verification.
+    /// Returns `(gba_cycles_consumed, executed_mips_instructions)`.
+    #[cfg(not(target_os = "psp"))]
+    pub fn verify_run_chained_counted(
+        &self,
+        ctx: &mut CpuContext,
+        mem: Option<&mut JitMemMap>,
+        cycles_budget: i32,
+    ) -> (u32, usize) {
         const CTX_BASE: u32 = 0x1000_0000;
         const MEM_BASE: u32 = 0x2000_0000;
         const ROM_VA: u32 = 0x3000_0000;
         const EWRAM_VA: u32 = 0x4000_0000;
         const IWRAM_VA: u32 = 0x5000_0000;
+        const PRAM_VA: u32 = 0x5400_0000;
+        const VRAM_VA: u32 = 0x5800_0000;
+        const OAM_VA: u32 = 0x5C00_0000;
         const STACK_BASE: u32 = 0x7000_0000;
         const STACK_TOP: u32 = STACK_BASE + 1024;
         const LUT_VA: u32 = 0x8000_0000;
@@ -3124,12 +3755,18 @@ impl MipsDynarec {
         let mut regs = [0u32; 32];
         let mut stack = [0u8; 1024];
         let mut lo = 0u32;
+        let mut hi = 0u32;
 
-        // Seed sentinel values in callee-saved $s0..$s3 to prove O32 ABI preservation
+        // Seed sentinel values in all callee-saved registers ($s0..$s7, $fp) to verify O32 ABI
         regs[S0 as usize] = 0xDEAD_0000;
         regs[S1 as usize] = 0xDEAD_0001;
         regs[S2 as usize] = 0xDEAD_0002;
         regs[S3 as usize] = 0xDEAD_0003;
+        regs[S4 as usize] = 0xDEAD_0004;
+        regs[S5 as usize] = 0xDEAD_0005;
+        regs[S6 as usize] = 0xDEAD_0006;
+        regs[S7 as usize] = 0xDEAD_0007;
+        regs[FP as usize] = 0xDEAD_0008;
         regs[SP as usize] = STACK_TOP;
         regs[RA as usize] = RET_SENTINEL;
         regs[A0 as usize] = CTX_BASE;
@@ -3147,6 +3784,15 @@ impl MipsDynarec {
                 }
                 if (EWRAM_VA..EWRAM_VA + 0x4_0000).contains(&addr) && !m.ewram_ptr.is_null() {
                     return unsafe { *m.ewram_ptr.add((addr - EWRAM_VA) as usize) };
+                }
+                if (PRAM_VA..PRAM_VA + 0x400).contains(&addr) && !m.pram_ptr.is_null() {
+                    return unsafe { *m.pram_ptr.add((addr - PRAM_VA) as usize) };
+                }
+                if (VRAM_VA..VRAM_VA + 0x1_8000).contains(&addr) && !m.vram_ptr.is_null() {
+                    return unsafe { *m.vram_ptr.add((addr - VRAM_VA) as usize) };
+                }
+                if (OAM_VA..OAM_VA + 0x400).contains(&addr) && !m.oam_ptr.is_null() {
+                    return unsafe { *m.oam_ptr.add((addr - OAM_VA) as usize) };
                 }
                 if addr >= ROM_VA && (addr - ROM_VA) < m.rom_len && !m.rom_ptr.is_null() {
                     return unsafe { *m.rom_ptr.add((addr - ROM_VA) as usize) };
@@ -3170,6 +3816,18 @@ impl MipsDynarec {
                         unsafe { *m.ewram_ptr.add((addr - EWRAM_VA) as usize) = val };
                         return;
                     }
+                    if (PRAM_VA..PRAM_VA + 0x400).contains(&addr) && !m.pram_ptr.is_null() {
+                        unsafe { *m.pram_ptr.add((addr - PRAM_VA) as usize) = val };
+                        return;
+                    }
+                    if (VRAM_VA..VRAM_VA + 0x1_8000).contains(&addr) && !m.vram_ptr.is_null() {
+                        unsafe { *m.vram_ptr.add((addr - VRAM_VA) as usize) = val };
+                        return;
+                    }
+                    if (OAM_VA..OAM_VA + 0x400).contains(&addr) && !m.oam_ptr.is_null() {
+                        unsafe { *m.oam_ptr.add((addr - OAM_VA) as usize) = val };
+                        return;
+                    }
                 }
                 panic!("unexpected simulated write8 at {addr:#010x}");
             };
@@ -3190,7 +3848,7 @@ impl MipsDynarec {
                     ctx.cycles_done
                 };
             }
-            if (MEM_BASE..MEM_BASE + 20).contains(&addr) {
+            if (MEM_BASE..MEM_BASE + 36).contains(&addr) {
                 let off = addr - MEM_BASE;
                 return match (off, mem) {
                     (0, Some(m)) => {
@@ -3216,6 +3874,28 @@ impl MipsDynarec {
                         }
                     }
                     (16, Some(m)) => m.iwram_code_mask,
+                    (20, Some(m)) => {
+                        if m.pram_ptr.is_null() {
+                            0
+                        } else {
+                            PRAM_VA
+                        }
+                    }
+                    (24, Some(m)) => {
+                        if m.vram_ptr.is_null() {
+                            0
+                        } else {
+                            VRAM_VA
+                        }
+                    }
+                    (28, Some(m)) => {
+                        if m.oam_ptr.is_null() {
+                            0
+                        } else {
+                            OAM_VA
+                        }
+                    }
+                    (32, Some(m)) => m.vram_dirty_mask,
                     _ => 0,
                 };
             }
@@ -3252,6 +3932,12 @@ impl MipsDynarec {
                 }
                 return;
             }
+            if addr == MEM_BASE + 32 {
+                if let Some(m) = mem {
+                    m.vram_dirty_mask = val;
+                }
+                return;
+            }
             let b = val.to_le_bytes();
             for (k, &byte) in b.iter().enumerate() {
                 write_u8(mem, stack, addr + k as u32, byte);
@@ -3261,6 +3947,7 @@ impl MipsDynarec {
         let exec_one = |w: u32,
                         regs: &mut [u32; 32],
                         lo: &mut u32,
+                        hi: &mut u32,
                         ctx: &mut CpuContext,
                         mem: &mut Option<&mut JitMemMap>,
                         stack: &mut [u8; 1024],
@@ -3285,7 +3972,9 @@ impl MipsDynarec {
                     0x00 => regs[rd] = regs[rt] << sa,
                     0x02 => regs[rd] = regs[rt] >> sa,
                     0x03 => regs[rd] = ((regs[rt] as i32) >> sa) as u32,
+                    0x04 => regs[rd] = regs[rt] << (regs[rs] & 31),
                     0x06 => regs[rd] = regs[rt] >> (regs[rs] & 31),
+                    0x07 => regs[rd] = ((regs[rt] as i32) >> (regs[rs] & 31)) as u32,
                     0x08 => {
                         let target = regs[rs];
                         if target == RET_SENTINEL {
@@ -3294,8 +3983,24 @@ impl MipsDynarec {
                             branch_target = Some(((target - SIM_CODE_VA) / 4) as usize);
                         }
                     }
+                    0x09 => {
+                        let target = regs[rs];
+                        regs[rd] = SIM_CODE_VA.wrapping_add(((next_pc + 1) as u32) * 4);
+                        branch_target = Some(((target - SIM_CODE_VA) / 4) as usize);
+                    }
+                    0x10 => regs[rd] = *hi,
                     0x12 => regs[rd] = *lo,
-                    0x19 => *lo = regs[rs].wrapping_mul(regs[rt]),
+                    0x18 => {
+                        let prod =
+                            (regs[rs] as i32 as i64).wrapping_mul(regs[rt] as i32 as i64) as u64;
+                        *lo = prod as u32;
+                        *hi = (prod >> 32) as u32;
+                    }
+                    0x19 => {
+                        let prod = (regs[rs] as u64).wrapping_mul(regs[rt] as u64);
+                        *lo = prod as u32;
+                        *hi = (prod >> 32) as u32;
+                    }
                     0x21 => regs[rd] = regs[rs].wrapping_add(regs[rt]),
                     0x23 => regs[rd] = regs[rs].wrapping_sub(regs[rt]),
                     0x24 => regs[rd] = regs[rs] & regs[rt],
@@ -3395,6 +4100,7 @@ impl MipsDynarec {
                 w,
                 &mut regs,
                 &mut lo,
+                &mut hi,
                 ctx,
                 &mut mem_opt,
                 &mut stack,
@@ -3403,10 +4109,12 @@ impl MipsDynarec {
 
             if do_return || branch_target.is_some() {
                 if next_pc < code.len() {
+                    steps += 1;
                     let _ = exec_one(
                         code[next_pc],
                         &mut regs,
                         &mut lo,
+                        &mut hi,
                         ctx,
                         &mut mem_opt,
                         &mut stack,
@@ -3419,7 +4127,12 @@ impl MipsDynarec {
                     assert_eq!(regs[S1 as usize], 0xDEAD_0001);
                     assert_eq!(regs[S2 as usize], 0xDEAD_0002);
                     assert_eq!(regs[S3 as usize], 0xDEAD_0003);
-                    return regs[V0 as usize];
+                    assert_eq!(regs[S4 as usize], 0xDEAD_0004);
+                    assert_eq!(regs[S5 as usize], 0xDEAD_0005);
+                    assert_eq!(regs[S6 as usize], 0xDEAD_0006);
+                    assert_eq!(regs[S7 as usize], 0xDEAD_0007);
+                    assert_eq!(regs[FP as usize], 0xDEAD_0008);
+                    return (regs[V0 as usize], steps);
                 }
                 pc = branch_target.unwrap();
             } else {
@@ -3971,6 +4684,239 @@ mod tests {
             &jit_bus.iwram[0x3000..0x3048],
             &ref_bus.iwram[0x3000..0x3048],
             "SoundMainRAM_Reverb ARM JIT diverged from ARM7TDMI"
+        );
+    }
+
+    #[test]
+    fn dynarec_fast_stubs_handle_vram_pram_oam_without_bailing_and_shrink_block_size() {
+        // Thumb block writing & reading PRAM (0x05), VRAM (0x06 + mirror 0x06018000), and OAM (0x07)
+        // r0 = 0x0500_0000, r1 = 0x0600_1000, r2 = 0x0700_0000, r3 = 0x1234_5678, r4 = 0x0601_9000
+        let thumb: [u16; 7] = [
+            0x6003, // STR  r3, [r0, #0]  -> PRAM[0..4] = 0x1234_5678
+            0x600B, // STR  r3, [r1, #0]  -> VRAM[0x1000..0x1004] (page 1)
+            0x6013, // STR  r3, [r2, #0]  -> OAM[0..4]
+            0x6805, // LDR  r5, [r0, #0]  -> read PRAM
+            0x680E, // LDR  r6, [r1, #0]  -> read VRAM
+            0x6827, // LDR  r7, [r4, #0]  -> read VRAM mirror 0x0601_9000 == 0x0601_1000
+            0x8810, // LDRH r0, [r2, #0]  -> read OAM halfword
+        ];
+        let mut bus = GbaBus::new(RomBacking::InMemory(alloc::vec![0u8; 0x200]));
+        bus.dirty_vram_mask = 0;
+        bus.write32(0x0601_1000, 0xCAFE_BABE);
+        bus.dirty_vram_mask = 0;
+
+        let mut jit = MipsDynarec::new(64 * 1024);
+        let blk = jit
+            .compile_thumb_block(0x0800_0000, &thumb)
+            .expect("VRAM/PRAM/OAM block compiles");
+
+        // Shared out-of-line stubs must keep a 7-memory-op block tiny (< 90 MIPS words vs ~260 inline!)
+        assert!(
+            blk.word_len < 90,
+            "expected compact stub calls (< 90 words), got {} words",
+            blk.word_len
+        );
+
+        let mut ctx = CpuContext {
+            cpsr: FLAG_T | 0x1F,
+            ..CpuContext::default()
+        };
+        ctx.r[0] = 0x0500_0000;
+        ctx.r[1] = 0x0600_1000;
+        ctx.r[2] = 0x0700_0000;
+        ctx.r[3] = 0x1234_5678;
+        ctx.r[4] = 0x0601_9000;
+        ctx.r[15] = 0x0800_0000;
+
+        let mut mem = bus.jit_mem_map(jit.iwram_code_mask);
+        let cycles = jit.verify_run_chained(&mut ctx, Some(&mut mem), 256);
+
+        assert_eq!(
+            cycles, 21,
+            "all 7 VRAM/PRAM/OAM ops must run without bailing"
+        );
+        assert_eq!(ctx.r[15], 0x0800_000E);
+        assert_eq!(ctx.r[5], 0x1234_5678);
+        assert_eq!(ctx.r[6], 0x1234_5678);
+        assert_eq!(ctx.r[7], 0xCAFE_BABE);
+        assert_eq!(ctx.r[0], 0x5678);
+        assert_ne!(
+            mem.vram_dirty_mask & (1 << 1),
+            0,
+            "VRAM page 1 must be marked dirty"
+        );
+    }
+
+    #[test]
+    fn dynarec_compiles_thumb_variable_shifts_and_pc_jump_tables_with_exact_parity() {
+        // Format 4 variable shifts: LSL(0x4080), LSR(0x40C0), ASR(0x4100), ROR(0x41C0)
+        // r0 = value, r1 = shift amount
+        let ops: [u16; 4] = [0x4088, 0x40C8, 0x4108, 0x41C8]; // op r0, r1
+        let test_vals: &[u32] = &[0x8000_0001, 0x7FFF_FFFE, 0x1234_5678, 0x0000_0000];
+        let test_shifts: &[u32] = &[0, 1, 7, 16, 31, 32, 33, 64, 255, 256];
+
+        for &op in &ops {
+            let mut rom = alloc::vec![0u8; 0x100];
+            rom[0..2].copy_from_slice(&op.to_le_bytes());
+            let mut jit = MipsDynarec::new(64 * 1024);
+            jit.compile_thumb_block(0x0800_0000, &[op])
+                .expect("variable shift op must compile");
+
+            for &val in test_vals {
+                for &sh in test_shifts {
+                    for init_c in [0u32, FLAG_C] {
+                        let cpsr = FLAG_T | 0x1F | init_c;
+                        let mut ref_bus = GbaBus::new(RomBacking::InMemory(rom.clone()));
+                        let mut ref_cpu = Arm7Tdmi::new();
+                        ref_cpu.reset_skip_bios();
+                        ref_cpu.ctx.cpsr = cpsr;
+                        ref_cpu.ctx.r[0] = val;
+                        ref_cpu.ctx.r[1] = sh;
+                        ref_cpu.step(&mut ref_bus);
+
+                        let mut jit_ctx = CpuContext {
+                            cpsr,
+                            ..CpuContext::default()
+                        };
+                        jit_ctx.r[0] = val;
+                        jit_ctx.r[1] = sh;
+                        jit_ctx.r[15] = 0x0800_0000;
+                        jit.verify_run_chained(&mut jit_ctx, None, 64);
+
+                        assert_eq!(
+                            jit_ctx.r[0], ref_cpu.ctx.r[0],
+                            "shift op={op:#06x} val={val:#x} sh={sh} result mismatch"
+                        );
+                        assert_eq!(
+                            jit_ctx.cpsr & (FLAG_N | FLAG_Z | FLAG_C | FLAG_V),
+                            ref_cpu.ctx.cpsr & (FLAG_N | FLAG_Z | FLAG_C | FLAG_V),
+                            "shift op={op:#06x} val={val:#x} sh={sh} init_c={init_c:#x} flags mismatch"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Format 5 switch jump table: ADD pc, r0 (0x4487) -> chains to target block!
+        // At 0x0800_0000: ADD pc, r0 (pc4 = 0x0800_0004; r0 = 0x1C -> target = 0x0800_0020)
+        // At 0x0800_0020: MOV r2, #77; MOV pc, r3 (0x469F -> target = r3 = 0x0800_0040)
+        // At 0x0800_0040: ADD r2, #3
+        let mut jit2 = MipsDynarec::new(64 * 1024);
+        jit2.compile_thumb_block(0x0800_0000, &[0x4487]).unwrap();
+        jit2.compile_thumb_block(0x0800_0020, &[0x224D, 0x469F])
+            .unwrap();
+        jit2.compile_thumb_block(0x0800_0040, &[0x3203]).unwrap();
+
+        let mut ctx = CpuContext {
+            cpsr: FLAG_T | 0x1F,
+            ..CpuContext::default()
+        };
+        ctx.r[0] = 0x1C;
+        ctx.r[3] = 0x0800_0041; // bit 0 ignored by MOV pc, Rs
+        ctx.r[15] = 0x0800_0000;
+        let cyc = jit2.verify_run_chained(&mut ctx, None, 100);
+        assert!(cyc >= 7);
+        assert_eq!(ctx.r[2], 80);
+        assert_eq!(ctx.r[15], 0x0800_0042);
+    }
+
+    #[test]
+    fn dynarec_compiles_arm32_ldm_stm_and_64bit_multiply_with_exact_parity() {
+        // ARM32 function in IWRAM 0x0300_1000:
+        //   stmdb sp!, {r4, r5, lr}       (0xE92D_4030)
+        //   umull r4, r5, r0, r1          (0xE085_4190) -> r4=lo, r5=hi
+        //   smlal r4, r5, r2, r3          (0xE0E5_4392) -> r5:r4 += (r2 as i64)*(r3 as i64)
+        //   mov   r0, r4                  (0xE1A0_0004)
+        //   mov   r1, r5                  (0xE1A0_1005)
+        //   ldmia sp!, {r4, r5, pc}       (0xE8BD_8030)
+        let arm_fn: [u32; 6] = [
+            0xE92D_4030,
+            0xE085_4190,
+            0xE0E5_4392,
+            0xE1A0_0004,
+            0xE1A0_1005,
+            0xE8BD_8030,
+        ];
+        let mut ref_bus = GbaBus::new(RomBacking::InMemory(alloc::vec![0u8; 0x200]));
+        for (i, &w) in arm_fn.iter().enumerate() {
+            ref_bus.write32(0x0300_1000 + (i as u32) * 4, w);
+        }
+        let mut jit_bus = GbaBus::new(RomBacking::InMemory(alloc::vec![0u8; 0x200]));
+        jit_bus.iwram.copy_from_slice(&ref_bus.iwram);
+
+        let mut ref_cpu = Arm7Tdmi::new();
+        ref_cpu.reset_skip_bios();
+        ref_cpu.ctx.r[0] = 0x8000_1234;
+        ref_cpu.ctx.r[1] = 0x0003_0005;
+        ref_cpu.ctx.r[2] = (-12345i32) as u32;
+        ref_cpu.ctx.r[3] = 67890;
+        ref_cpu.ctx.r[4] = 0xDEAD_BEEF;
+        ref_cpu.ctx.r[5] = 0xCAFE_BABE;
+        ref_cpu.ctx.r[13] = 0x0300_7F00;
+        ref_cpu.ctx.r[14] = 0x0300_2000;
+        ref_cpu.ctx.r[15] = 0x0300_1000;
+        while ref_cpu.ctx.r[15] != 0x0300_2000 {
+            ref_cpu.step(&mut ref_bus);
+        }
+
+        let mut jit = MipsDynarec::new(64 * 1024);
+        jit.compile_arm_block(0x0300_1000, &arm_fn)
+            .expect("ARM LDM/STM/UMULL/SMLAL block must compile");
+
+        let mut jit_ctx = CpuContext::default();
+        jit_ctx.r[0] = 0x8000_1234;
+        jit_ctx.r[1] = 0x0003_0005;
+        jit_ctx.r[2] = (-12345i32) as u32;
+        jit_ctx.r[3] = 67890;
+        jit_ctx.r[4] = 0xDEAD_BEEF;
+        jit_ctx.r[5] = 0xCAFE_BABE;
+        jit_ctx.r[13] = 0x0300_7F00;
+        jit_ctx.r[14] = 0x0300_2000;
+        jit_ctx.r[15] = 0x0300_1000;
+        let mut mem = jit_bus.jit_mem_map(jit.iwram_code_mask);
+        let cyc = jit.verify_run_chained(&mut jit_ctx, Some(&mut mem), 500);
+
+        assert!(cyc > 10 && cyc < 500);
+        assert_eq!(jit_ctx.r[15], 0x0300_2000);
+        assert_eq!(jit_ctx.r[13], 0x0300_7F00);
+        assert_eq!(jit_ctx.r[0], ref_cpu.ctx.r[0]);
+        assert_eq!(jit_ctx.r[1], ref_cpu.ctx.r[1]);
+        assert_eq!(jit_ctx.r[4], 0xDEAD_BEEF);
+        assert_eq!(jit_ctx.r[5], 0xCAFE_BABE);
+    }
+
+    #[test]
+    fn dynarec_benchmark_mips_insns_per_gba_cycle_fits_60fps_psp_budget() {
+        // Realistic tight SoundMainRAM + VRAM blit loop (64 iterations)
+        let mut bus = GbaBus::new(RomBacking::InMemory(alloc::vec![0x33u8; 0x1000]));
+        let loop_thumb: [u16; 6] = [
+            0x6803, // LDR r3, [r0, #0] (ROM)
+            0x600B, // STR r3, [r1, #0] (VRAM)
+            0x3004, // ADD r0, #4
+            0x3104, // ADD r1, #4
+            0x3A01, // SUB r2, #1
+            0xD1F9, // BNE -14
+        ];
+        let mut jit = MipsDynarec::new(2 * 1024 * 1024);
+        jit.compile_thumb_block(0x0800_0400, &loop_thumb).unwrap();
+
+        let mut ctx = CpuContext {
+            cpsr: FLAG_T | 0x1F,
+            ..CpuContext::default()
+        };
+        ctx.r[0] = 0x0800_0200;
+        ctx.r[1] = 0x0600_0000;
+        ctx.r[2] = 64;
+        ctx.r[15] = 0x0800_0400;
+        let mut mem = bus.jit_mem_map(jit.iwram_code_mask);
+        let (gba_cycles, mips_insns) =
+            jit.verify_run_chained_counted(&mut ctx, Some(&mut mem), 5000);
+        assert_eq!(ctx.r[2], 0);
+        // 333 MHz PSP / 16.78 MHz GBA = 19.85 MIPS cycles per GBA cycle; must stay well under 12!
+        let ratio = (mips_insns as f64) / (gba_cycles as f64);
+        assert!(
+            ratio < 12.0,
+            "MIPS/GBA ratio {ratio:.2} ({mips_insns} MIPS insns / {gba_cycles} GBA cycles) too high for 60 FPS!"
         );
     }
 }

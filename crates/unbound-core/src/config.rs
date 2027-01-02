@@ -84,12 +84,42 @@ impl TurboSpeed {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FramePace {
+    /// Targets 60 FPS with adaptive frameskip (down to 20 FPS floor) so gameplay & audio stay 100% speed.
+    Auto60 = 0,
+    /// Fixed 30 FPS video (renders 1 of every 2 GBA frames; halves PPU/GE load, full 60 Hz logic/audio).
+    Steady30 = 1,
+    /// Fixed 20 FPS video (renders 1 of every 3 GBA frames; cuts PPU/GE load by 67%, full 60 Hz logic/audio).
+    Perf20 = 2,
+}
+
+impl FramePace {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Steady30,
+            2 => Self::Perf20,
+            _ => Self::Auto60,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto60 => "Auto 60->20 FPS",
+            Self::Steady30 => "Steady 30 FPS",
+            Self::Perf20 => "Perf 20 FPS",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeConfig {
     pub display_mode: DisplayMode,
     pub bilinear_filter: bool,
     pub swap_ab: bool,
     pub turbo_speed: TurboSpeed,
     pub clock_profile: ClockProfile,
+    pub frame_pace: FramePace,
     pub use_media_engine: bool,
     pub use_vme_audio: bool,
     pub unlock_4mb_vram: bool,
@@ -107,6 +137,7 @@ impl Default for RuntimeConfig {
             swap_ab: false,
             turbo_speed: TurboSpeed::X2,
             clock_profile: ClockProfile::Mhz333,
+            frame_pace: FramePace::Auto60,
             use_media_engine: true,
             use_vme_audio: true,
             unlock_4mb_vram: true,
@@ -135,6 +166,7 @@ impl RuntimeConfig {
         out[6] = cfg.clock_profile as u8;
         out[7] = cfg.turbo_speed as u8;
         out[8] = cfg.active_save_slot;
+        out[9] = cfg.frame_pace as u8;
         let mut flags = 0u16;
         if cfg.bilinear_filter {
             flags |= 1 << 0;
@@ -184,6 +216,7 @@ impl RuntimeConfig {
                 clock_profile: ClockProfile::from_u8(bytes[6]),
                 turbo_speed: TurboSpeed::from_u8(bytes[7]),
                 active_save_slot: bytes[8],
+                frame_pace: FramePace::from_u8(bytes[9]),
                 bilinear_filter: (flags & (1 << 0)) != 0,
                 swap_ab: (flags & (1 << 1)) != 0,
                 use_media_engine: (flags & (1 << 2)) != 0,
@@ -210,6 +243,7 @@ mod tests {
             swap_ab: true,
             turbo_speed: TurboSpeed::X3,
             clock_profile: ClockProfile::Mhz222,
+            frame_pace: FramePace::Perf20,
             use_media_engine: true,
             use_vme_audio: false,
             unlock_4mb_vram: true,

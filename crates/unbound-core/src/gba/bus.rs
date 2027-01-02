@@ -2,6 +2,7 @@
 //! DMA 0-3, Timers 0-3, IRQ, Keypad, Flash1M, GPIO RTC, and dirty-page VRAM tracking.
 
 use crate::gba::apu::GbaApu;
+use crate::gba::fast_mem::{copy_bytes_fast, fill_bytes_u32_pattern};
 use crate::gba::flash::Flash1M;
 use crate::gba::ppu::{OAM_SIZE, PRAM_SIZE, PpuFrameSnapshot, ScanlineRegs, VRAM_SIZE};
 use crate::gba::rtc::{GpioRtc, RtcDateTime};
@@ -202,19 +203,23 @@ impl RomBacking {
     }
 }
 
-/// Direct raw-pointer table handed to native MIPS Allegrex JIT blocks so loads/stores
-/// into ROM, EWRAM, and IWRAM execute in 5-7 inline MIPS instructions with zero Rust calls.
+/// Direct raw-pointer table handed to native MIPS Allegrex JIT blocks and shared out-of-line
+/// memory stubs so loads/stores into ROM, EWRAM, IWRAM, PRAM, VRAM, and OAM execute natively
+/// with zero Rust round-trips.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct JitMemMap {
-    pub rom_ptr: *const u8,
-    pub rom_len: u32,
-    pub ewram_ptr: *mut u8,
-    pub iwram_ptr: *mut u8,
+    pub rom_ptr: *const u8, // offset 0
+    pub rom_len: u32,       // offset 4
+    pub ewram_ptr: *mut u8, // offset 8
+    pub iwram_ptr: *mut u8, // offset 12
     /// Bitmask of 1 KB IWRAM pages (`0..32`) that currently hold compiled JIT blocks.
-    /// Inline JIT stores into IWRAM check `(iwram_code_mask >> page) & 1` and bail to Rust
-    /// for self-modifying-code invalidation without ever penalizing stack/data writes.
-    pub iwram_code_mask: u32,
+    pub iwram_code_mask: u32, // offset 16
+    pub pram_ptr: *mut u8,  // offset 20
+    pub vram_ptr: *mut u8,  // offset 24
+    pub oam_ptr: *mut u8,   // offset 28
+    /// Accumulates 4 KB VRAM dirty pages written natively by JIT VRAM store stubs.
+    pub vram_dirty_mask: u32, // offset 32
 }
 
 #[derive(Clone, Copy, Default)]
@@ -336,6 +341,10 @@ impl GbaBus {
             ewram_ptr: self.ewram.as_mut_ptr(),
             iwram_ptr: self.iwram.as_mut_ptr(),
             iwram_code_mask,
+            pram_ptr: self.pram.as_mut_ptr(),
+            vram_ptr: self.vram.as_mut_ptr(),
+            oam_ptr: self.oam.as_mut_ptr(),
+            vram_dirty_mask: 0,
         }
     }
 
@@ -1106,9 +1115,9 @@ impl GbaBus {
                                 let off = (d_addr as usize) & 0x3_FFFF;
                                 if off + byte_len <= self.ewram.len() {
                                     unsafe {
-                                        core::ptr::copy_nonoverlapping(
-                                            s_ptr,
+                                        copy_bytes_fast(
                                             self.ewram.as_mut_ptr().add(off),
+                                            s_ptr,
                                             byte_len,
                                         );
                                     }
@@ -1119,9 +1128,9 @@ impl GbaBus {
                                 let off = (d_addr as usize) & 0x7FFF;
                                 if off + byte_len <= self.iwram.len() {
                                     unsafe {
-                                        core::ptr::copy_nonoverlapping(
-                                            s_ptr,
+                                        copy_bytes_fast(
                                             self.iwram.as_mut_ptr().add(off),
+                                            s_ptr,
                                             byte_len,
                                         );
                                     }
@@ -1138,9 +1147,9 @@ impl GbaBus {
                                 let off = (d_addr as usize) & 0x3FF;
                                 if off + byte_len <= self.pram.len() {
                                     unsafe {
-                                        core::ptr::copy_nonoverlapping(
-                                            s_ptr,
+                                        copy_bytes_fast(
                                             self.pram.as_mut_ptr().add(off),
+                                            s_ptr,
                                             byte_len,
                                         );
                                     }
@@ -1151,9 +1160,9 @@ impl GbaBus {
                                 let off = Self::vram_index(d_addr);
                                 if off + byte_len <= self.vram.len() {
                                     unsafe {
-                                        core::ptr::copy_nonoverlapping(
-                                            s_ptr,
+                                        copy_bytes_fast(
                                             self.vram.as_mut_ptr().add(off),
+                                            s_ptr,
                                             byte_len,
                                         );
                                     }
@@ -1169,9 +1178,9 @@ impl GbaBus {
                                 let off = (d_addr as usize) & 0x3FF;
                                 if off + byte_len <= self.oam.len() {
                                     unsafe {
-                                        core::ptr::copy_nonoverlapping(
-                                            s_ptr,
+                                        copy_bytes_fast(
                                             self.oam.as_mut_ptr().add(off),
+                                            s_ptr,
                                             byte_len,
                                         );
                                     }
@@ -1190,27 +1199,33 @@ impl GbaBus {
                     false
                 }
             } else if src_mode == 2 {
-                // Fast fixed-source fill (DmaFill16 / DmaFill32 — VRAM/OAM/PLTT/EWRAM clears!)
+                // Fast fixed-source fill (DmaFill16 / DmaFill32 — ANY 32-bit pattern or zero!)
                 let fill_val = if word_32 {
                     self.read32(s_addr)
                 } else {
                     let h = self.read16(s_addr) as u32;
                     h | (h << 16)
                 };
-                if fill_val == 0 {
+                if (byte_len & 3) == 0 && (d_addr & 3) == 0 {
                     let mut ok = false;
                     match d_addr >> 24 {
                         0x02 => {
                             let off = (d_addr as usize) & 0x3_FFFF;
                             if off + byte_len <= self.ewram.len() {
-                                self.ewram[off..off + byte_len].fill(0);
+                                fill_bytes_u32_pattern(
+                                    &mut self.ewram[off..off + byte_len],
+                                    fill_val,
+                                );
                                 ok = true;
                             }
                         }
                         0x03 => {
                             let off = (d_addr as usize) & 0x7FFF;
                             if off + byte_len <= self.iwram.len() {
-                                self.iwram[off..off + byte_len].fill(0);
+                                fill_bytes_u32_pattern(
+                                    &mut self.iwram[off..off + byte_len],
+                                    fill_val,
+                                );
                                 let p0 = off >> 10;
                                 let p1 = (off + byte_len - 1) >> 10;
                                 for p in p0..=p1 {
@@ -1223,14 +1238,20 @@ impl GbaBus {
                         0x05 => {
                             let off = (d_addr as usize) & 0x3FF;
                             if off + byte_len <= self.pram.len() {
-                                self.pram[off..off + byte_len].fill(0);
+                                fill_bytes_u32_pattern(
+                                    &mut self.pram[off..off + byte_len],
+                                    fill_val,
+                                );
                                 ok = true;
                             }
                         }
                         0x06 => {
                             let off = Self::vram_index(d_addr);
                             if off + byte_len <= self.vram.len() {
-                                self.vram[off..off + byte_len].fill(0);
+                                fill_bytes_u32_pattern(
+                                    &mut self.vram[off..off + byte_len],
+                                    fill_val,
+                                );
                                 let p0 = (off >> 12).min(23);
                                 let p1 = ((off + byte_len - 1) >> 12).min(23);
                                 for p in p0..=p1 {
@@ -1242,7 +1263,10 @@ impl GbaBus {
                         0x07 => {
                             let off = (d_addr as usize) & 0x3FF;
                             if off + byte_len <= self.oam.len() {
-                                self.oam[off..off + byte_len].fill(0);
+                                fill_bytes_u32_pattern(
+                                    &mut self.oam[off..off + byte_len],
+                                    fill_val,
+                                );
                                 ok = true;
                             }
                         }
@@ -1348,6 +1372,33 @@ impl GbaBus {
         }
     }
 
+    /// Returns the exact number of GBA cycles until the earliest active non-cascade timer
+    /// overflows (or `u32::MAX` if no free-running timer is active).
+    #[inline(always)]
+    pub fn cycles_until_next_timer_overflow(&self) -> u32 {
+        if self.active_timers == 0 {
+            return u32::MAX;
+        }
+        const PRESCALER_SHIFTS: [u32; 4] = [0, 6, 8, 10];
+        let mut min_cyc = u32::MAX;
+        for ch in 0..4 {
+            if (self.active_timers & (1 << ch)) == 0 {
+                continue;
+            }
+            let ctrl = self.timers[ch].ctrl;
+            if ch > 0 && (ctrl & 0x0004) != 0 {
+                continue; // cascade timer depends on ch - 1 overflow
+            }
+            let ticks_left = 0x1_0000u32 - (self.timers[ch].counter as u32);
+            let shift = PRESCALER_SHIFTS[(ctrl & 3) as usize];
+            let cyc = (ticks_left << shift).saturating_sub(self.timers[ch].sub_cycles);
+            if cyc < min_cyc {
+                min_cyc = cyc;
+            }
+        }
+        min_cyc
+    }
+
     #[inline(always)]
     pub fn step_timers(&mut self, cycles: u32) {
         if self.active_timers == 0 {
@@ -1436,19 +1487,27 @@ impl GbaBus {
     }
 
     /// Copies only modified 4KB VRAM pages (plus PRAM & OAM) into `PpuFrameSnapshot`
-    /// to minimize uncached bus traffic to the Sony PSP Media Engine.
+    /// using word-wide fast copies to minimize bus traffic to the Sony PSP Media Engine.
     pub fn sync_snapshot_memory(&mut self, snap: &mut PpuFrameSnapshot) {
         let mask = self.dirty_vram_mask;
         if mask != 0 {
             for page in 0..24usize {
                 if (mask & (1u32 << page)) != 0 {
                     let start = page * 4096;
-                    snap.vram[start..start + 4096].copy_from_slice(&self.vram[start..start + 4096]);
+                    unsafe {
+                        copy_bytes_fast(
+                            snap.vram.as_mut_ptr().add(start),
+                            self.vram.as_ptr().add(start),
+                            4096,
+                        );
+                    }
                 }
             }
         }
-        snap.pram.copy_from_slice(&self.pram);
-        snap.oam.copy_from_slice(&self.oam);
+        unsafe {
+            copy_bytes_fast(snap.pram.as_mut_ptr(), self.pram.as_ptr(), PRAM_SIZE);
+            copy_bytes_fast(snap.oam.as_mut_ptr(), self.oam.as_ptr(), OAM_SIZE);
+        }
         snap.dirty_vram_mask = mask;
         self.dirty_vram_mask = 0;
     }
@@ -1585,5 +1644,39 @@ mod tests {
         bus.write16(0x0400_00DC, 64);
         bus.write16(0x0400_00DE, 0x8500); // enable + 32-bit + src_mode=2 (fixed)
         assert!(bus.vram[..256].iter().all(|&b| b == 0));
+
+        // 3. Bulk DMA3 non-zero 32-bit pattern fill (e.g. sky backdrop / tilemap clear)
+        bus.write32(0x0200_0004, 0x1234_5678);
+        bus.write32(0x0400_00D4, 0x0200_0004);
+        bus.write32(0x0400_00D8, 0x0600_0200);
+        bus.write16(0x0400_00DC, 32);
+        bus.write16(0x0400_00DE, 0x8500);
+        assert_eq!(bus.read32(0x0600_0200), 0x1234_5678);
+        assert_eq!(bus.read32(0x0600_027C), 0x1234_5678);
+    }
+
+    #[test]
+    fn cycles_until_next_timer_overflow_returns_exact_cycle_distance() {
+        let mut bus = GbaBus::new(RomBacking::InMemory(vec![0u8; 0x100]));
+        assert_eq!(bus.cycles_until_next_timer_overflow(), u32::MAX);
+
+        // Timer 0: prescaler 1 (shift 0), reload = 0xFC00 -> 1024 cycles to overflow
+        bus.write16(0x0400_0100, 0xFC00);
+        bus.write16(0x0400_0102, 0x0080);
+        assert_eq!(bus.cycles_until_next_timer_overflow(), 1024);
+
+        // Timer 1: prescaler 64 (shift 6), reload = 0xFFF8 -> 8 * 64 = 512 cycles (sooner!)
+        bus.write16(0x0400_0104, 0xFFF8);
+        bus.write16(0x0400_0106, 0x0081);
+        assert_eq!(bus.cycles_until_next_timer_overflow(), 512);
+
+        // Step 100 cycles -> Timer 1 has 412 cycles left (with sub_cycles = 36)
+        bus.step_timers(100);
+        assert_eq!(bus.cycles_until_next_timer_overflow(), 412);
+
+        // Timer 2: cascade mode (bit 2) must NOT be treated as a free-running timer
+        bus.write16(0x0400_0108, 0xFFFF);
+        bus.write16(0x0400_010A, 0x0084);
+        assert_eq!(bus.cycles_until_next_timer_overflow(), 412);
     }
 }

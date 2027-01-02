@@ -18,6 +18,13 @@ pub const EMBEDDED_RUNTIME_PBP: Option<&'static [u8]> = Some(include_bytes!(conc
 #[cfg(not(has_embedded_runtime))]
 pub const EMBEDDED_RUNTIME_PBP: Option<&'static [u8]> = None;
 
+#[cfg(has_embedded_me_prx)]
+pub const EMBEDDED_ME_PRX: Option<&'static [u8]> =
+    Some(include_bytes!(concat!(env!("OUT_DIR"), "/embedded_me.prx")));
+
+#[cfg(not(has_embedded_me_prx))]
+pub const EMBEDDED_ME_PRX: Option<&'static [u8]> = None;
+
 fn main() -> Result<()> {
     let parsed = cli::Cli::parse();
     match parsed.command {

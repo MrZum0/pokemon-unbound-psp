@@ -2,6 +2,7 @@
 //! Zero heap allocations and zero integer divisions inside the scanline loops so rendering
 //! runs comfortably at 60 FPS on Sony PSP Allegrex (and on the Media Engine when enabled).
 
+use crate::gba::fast_mem::{fill_u8_fast, fill_u16_fast};
 use alloc::boxed::Box;
 
 pub const GBA_WIDTH: usize = 240;
@@ -167,10 +168,10 @@ fn fill_window_x(dst: &mut [u8; GBA_WIDTH], winh: u16, mask: u8) {
     let x1 = (((winh >> 8) & 0xFF) as usize).min(GBA_WIDTH);
     let x2 = ((winh & 0xFF) as usize).min(GBA_WIDTH);
     if x1 <= x2 {
-        dst[x1..x2].fill(mask);
+        fill_u8_fast(&mut dst[x1..x2], mask);
     } else {
-        dst[x1..GBA_WIDTH].fill(mask);
-        dst[0..x2].fill(mask);
+        fill_u8_fast(&mut dst[x1..GBA_WIDTH], mask);
+        fill_u8_fast(&mut dst[0..x2], mask);
     }
 }
 
@@ -856,7 +857,7 @@ pub fn render_direct_with_scratch<F>(
 
         // Forced blank -> white
         if (regs.dispcnt & 0x0080) != 0 {
-            row_out.fill(0xFFFF);
+            fill_u16_fast(row_out, 0xFFFF);
             emit_row(y, row_out);
             continue;
         }
@@ -878,11 +879,11 @@ pub fn render_direct_with_scratch<F>(
         // Full-black / full-white uniform screen fade shortcut (skip all BG & sprite rendering!)
         if !any_win && (regs.bldcnt & 0x3F) == 0x3F && evy == 16 && !obj_enabled {
             if eff_bld_mode == 2 {
-                row_out.fill(0xFFFF);
+                fill_u16_fast(row_out, 0xFFFF);
                 emit_row(y, row_out);
                 continue;
             } else if eff_bld_mode == 3 {
-                row_out.fill(0x8000);
+                fill_u16_fast(row_out, 0x8000);
                 emit_row(y, row_out);
                 continue;
             }
@@ -890,11 +891,11 @@ pub fn render_direct_with_scratch<F>(
 
         let mut any_semi = false;
         if obj_enabled {
-            scratch.obj_color.fill(0);
-            scratch.obj_prio.fill(4);
-            scratch.obj_semi.fill(0);
+            fill_u16_fast(&mut scratch.obj_color, 0);
+            fill_u8_fast(&mut scratch.obj_prio, 4);
+            fill_u8_fast(&mut scratch.obj_semi, 0);
             if objw_en {
-                scratch.obj_win.fill(0);
+                fill_u8_fast(&mut scratch.obj_win, 0);
             }
             any_semi = render_sprites_on_line(
                 vram,
@@ -914,11 +915,11 @@ pub fn render_direct_with_scratch<F>(
         let uniform_fade = (eff_bld_mode == 2 || eff_bld_mode == 3) && (regs.bldcnt & 0x3F) == 0x3F;
         if mode == 0 && !any_win && !any_semi && (eff_bld_mode == 0 || uniform_fade) {
             if uniform_fade && evy == 16 {
-                row_out.fill(if eff_bld_mode == 2 { 0xFFFF } else { 0x8000 });
+                fill_u16_fast(row_out, if eff_bld_mode == 2 { 0xFFFF } else { 0x8000 });
                 emit_row(y, row_out);
                 continue;
             }
-            row_out.fill(backdrop);
+            fill_u16_fast(row_out, backdrop);
             for prio in (0u8..4).rev() {
                 for bg in (0..4usize).rev() {
                     if (regs.dispcnt & (1 << (8 + bg))) != 0 && ((regs.bgcnt[bg] & 3) as u8) == prio
@@ -960,7 +961,7 @@ pub fn render_direct_with_scratch<F>(
         // or Modes 1-5) — pre-computes window mask & priority order ONCE per scanline!
         if any_win {
             let winout_lo = (regs.winout & 0x3F) as u8;
-            scratch.win_mask_line.fill(winout_lo);
+            fill_u8_fast(&mut scratch.win_mask_line, winout_lo);
             if objw_en {
                 let obj_m = ((regs.winout >> 8) & 0x3F) as u8;
                 for gx in 0..GBA_WIDTH {
@@ -1001,7 +1002,7 @@ pub fn render_direct_with_scratch<F>(
                     sorted_bgs[sorted_count] = (prio, bg as u8);
                     sorted_count += 1;
 
-                    scratch.bg_bufs[bg][..out_w].fill(0);
+                    fill_u16_fast(&mut scratch.bg_bufs[bg][..out_w], 0);
                     let is_affine = (mode == 1 && bg == 2) || (mode == 2 && bg >= 2);
                     if is_affine {
                         draw_affine_bg_line(
@@ -1029,7 +1030,7 @@ pub fn render_direct_with_scratch<F>(
                 if (regs.dispcnt & 0x0400) != 0 {
                     sorted_bgs[0] = ((regs.bgcnt[2] & 3) as u8, 2);
                     sorted_count = 1;
-                    scratch.bg_bufs[2][..out_w].fill(0);
+                    fill_u16_fast(&mut scratch.bg_bufs[2][..out_w], 0);
                     let row_off = y * GBA_WIDTH * 2;
                     let dst_base = x_offset as usize;
                     for gx in 0..GBA_WIDTH {
@@ -1043,7 +1044,7 @@ pub fn render_direct_with_scratch<F>(
                 if (regs.dispcnt & 0x0400) != 0 {
                     sorted_bgs[0] = ((regs.bgcnt[2] & 3) as u8, 2);
                     sorted_count = 1;
-                    scratch.bg_bufs[2][..out_w].fill(0);
+                    fill_u16_fast(&mut scratch.bg_bufs[2][..out_w], 0);
                     let page = if (regs.dispcnt & 0x0010) != 0 {
                         0xA000
                     } else {

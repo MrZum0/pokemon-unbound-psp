@@ -44,10 +44,18 @@ jobs:
         run: cargo build --release -p unbound-psp-builder
 
   psp-runtime-build:
-    name: Compile Native PSP Runtime (mipsel-sony-psp)
+    name: Compile Native PSP Runtime & Media Engine PRX (mipsel-sony-psp)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies for builder verification tool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
+
+      - name: Install Rust stable (for verify-eboot / patch-eboot-sfo)
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Install pinned nightly-2026-04-13 with rust-src
         run: rustup toolchain install nightly-2026-04-13 --component rust-src
@@ -59,38 +67,24 @@ jobs:
             | tar -xz -C "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Build native PSP EBOOT.PBP
+      - name: Build native PSP user-mode EBOOT.PBP
         working-directory: psp-runtime
         run: cargo psp --release
 
-      - name: Verify PRX ELF single-LOAD alignment & user-mode invariants
-        run: |
-          python3 - << 'EOF'
-          import struct, sys
-          data = open("psp-runtime/target/mipsel-sony-psp/release/EBOOT.PBP", "rb").read()
-          assert data[:4] == b"\x00PBP", "bad PBP magic"
-          offs = struct.unpack_from("<8I", data, 8)
-          elf = data[offs[6]:offs[7]]
-          assert elf[:4] == b"\x7fELF", "bad ELF magic"
-          e_type, e_mach = struct.unpack_from("<HH", elf, 16)
-          assert e_type == 0xFFA0 and e_mach == 8, f"unexpected PRX header {e_type:#x}/{e_mach}"
-          e_phoff, e_shoff = struct.unpack_from("<II", elf, 28)
-          e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from("<HHHH", elf, 42)
-          p_type, p_off, p_vaddr, p_paddr, p_filesz, p_memsz, _, p_align = struct.unpack_from("<8I", elf, e_phoff)
-          assert p_type == 1 and p_vaddr == 0 and (p_paddr & 0x80000000) == 0, "invalid user-mode PT_LOAD"
-          for i in range(e_shnum):
-              sh = struct.unpack_from("<10I", elf, e_shoff + i * e_shentsize)
-              sh_type, sh_flags, sh_addr, sh_off, sh_size, sh_align = sh[1], sh[2], sh[3], sh[4], sh[5], sh[8]
-              if sh_flags & 2:
-                  assert sh_off == p_off + sh_addr, f"section {i} offset {sh_off:#x} != {p_off + sh_addr:#x}"
-                  assert sh_align <= p_align, f"section {i} align {sh_align} > p_align {p_align}"
-                  if sh_type == 8:
-                      assert p_filesz <= sh_addr, f"filesz {p_filesz:#x} overlaps .bss at {sh_addr:#x}"
-          print(f"PRX ELF verified OK: filesz={p_filesz:#x}, memsz={p_memsz:#x}, align={p_align}")
-          EOF
+      - name: Build companion Media Engine kernel PRX (unbound_me.prx)
+        working-directory: psp-me-prx
+        run: cargo psp --release
 
-      - name: Upload compiled PSP runtime EBOOT.PBP artifact
+      - name: Patch standalone EBOOT PARAM.SFO (MEMSIZE=1), finalize kernel PRX, and verify both
+        run: |
+          cargo run --release -p unbound-psp-builder -- patch-eboot-sfo psp-runtime/target/mipsel-sony-psp/release/EBOOT.PBP
+          cargo run --release -p unbound-psp-builder -- verify-eboot --require-memsize psp-runtime/target/mipsel-sony-psp/release/EBOOT.PBP
+          cargo run --release -p unbound-psp-builder -- finalize-kernel-prx psp-me-prx/target/mipsel-sony-psp/release/unbound_me.prx
+
+      - name: Upload compiled PSP runtime & Media Engine PRX artifacts
         uses: actions/upload-artifact@v4
         with:
           name: unbound-psp-runtime-eboot
-          path: psp-runtime/target/mipsel-sony-psp/release/EBOOT.PBP
+          path: |
+            psp-runtime/target/mipsel-sony-psp/release/EBOOT.PBP
+            psp-me-prx/target/mipsel-sony-psp/release/unbound_me.prx

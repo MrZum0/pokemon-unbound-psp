@@ -1,12 +1,18 @@
 //! Pokemon Unbound PSP — Native Sony PSP Rust Runtime (`AndrewAltimit/rust-psp`).
 //!
-//! Hardware-Accelerated Architecture (guided by TheMrIron2's PSP Survival Guide):
-//! - User-mode EBOOT (`SceKernelPrimaryUserPartition`) unlocking full 64 MB RAM (`MEMSIZE=1`)
+//! Hardware-Accelerated Dual-Core Architecture (guided by TheMrIron2's PSP Survival Guide,
+//! mcidclan's MIT Media Engine & 4 MB EDRAM docs, and gpSP's MIPS dynarec design):
+//! - User-mode EBOOT (`SceKernelPrimaryUserPartition`, `MEMSIZE=1`) unlocking full 52 MB RAM
 //!   on PSP-2000/3000/Go/Street & PPSSPP, with single-slab adaptive LRU ROM cache on PSP-1000
-//! - Allegrex 333 MHz CPU + VFPU (`lv.q`/`sv.q`) + 16 KB Scratchpad SRAM (`0x00010000`) + O(1) MIPS Dynarec
-//! - Tile-batched zero-division PPU + single-pass active-160-row PSP swizzler + double-buffered GE
-//! - Dedicated background PSP audio thread + lock-free SPSC ring buffer (exact 44.1 kHz, zero truncation)
-//! - Adaptive 4 MB / 2 MB EDRAM + hardware PSP RTC + 3 atomic Flash1M save slots + PSP X/O prompts
+//! - Companion Kernel PRX (`unbound_me.prx`) on real CFW PSPs: unlocks 4 MB EDRAM and runs
+//!   100% of GBA PPU rendering + VME/scalar audio mixing on the secondary 333 MHz Media Engine
+//!   core completely in parallel with Allegrex CPU emulation
+//! - gpSP-class Chained MIPS Allegrex JIT (2 MB cache, 16,384-entry LUT, shared out-of-line
+//!   IWRAM/EWRAM/ROM/VRAM/PRAM/OAM stubs, full Thumb + ARM32 `LDM`/`STM`/`UMULL`/`SoundMainRAM`)
+//! - 4-word unrolled MIPS `fast_mem` bypassing `rust-psp`'s byte-loop `memset`/`memcpy`,
+//!   16 KB Scratchpad SRAM (`0x00010000`), VFPU (`lv.q`/`sv.q`) direct-to-EDRAM streaming
+//! - Adaptive 60->20 FPS / Steady 30 FPS / Performance 20 FPS frame pacing + live perf HUD
+//! - Dedicated background PSP 44.1 kHz stereo audio thread + lock-free SPSC ring buffer
 //!
 //! AI NOTICE: Built with AI assistance; see README.md and LICENSE for disclosures & attributions.
 
@@ -39,7 +45,7 @@ use hw_saves::{load_save_slot, load_settings, save_settings, write_save_slot};
 use hw_scratchpad::{init_ppu_scratch, init_scratchpad};
 use psp::input::{self, Controller};
 use psp::sys::{self, CtrlButtons};
-use unbound_core::config::{ClockProfile, DisplayMode, RuntimeConfig, TurboSpeed};
+use unbound_core::config::{ClockProfile, DisplayMode, FramePace, RuntimeConfig, TurboSpeed};
 use unbound_core::gba::ppu::{GBA_HEIGHT, PSP_TEX_WIDTH, ScanlineRegs, WIDE_TEX_WIDTH};
 use unbound_core::gba::{GbaSystem, key};
 
@@ -141,6 +147,14 @@ fn cycle_clock(c: ClockProfile) -> ClockProfile {
     }
 }
 
+fn cycle_frame_pace(p: FramePace) -> FramePace {
+    match p {
+        FramePace::Auto60 => FramePace::Steady30,
+        FramePace::Steady30 => FramePace::Perf20,
+        FramePace::Perf20 => FramePace::Auto60,
+    }
+}
+
 fn halt_with_error(msg: &str) -> ! {
     psp::dprintln!("Pokemon Unbound PSP — Startup Error:");
     psp::dprintln!("  {}", msg);
@@ -166,28 +180,36 @@ fn psp_main() {
     let mut cfg: RuntimeConfig = load_settings(pak.header.default_config);
     apply_clock_profile(cfg.clock_profile);
 
-    // 2. Initialize 16-bit PSM_5551 EDRAM layout & GE double-buffered renderer
-    let edram = init_edram(cfg.unlock_4mb_vram);
-    let mut ge = GeRenderer::init(edram);
-
-    // 3. Initialize zero-copy Scratchpad-to-EDRAM PPU & 4 KB audio scratch in User Partition 2
-    let mut me = match MediaEnginePipeline::init(edram.psp_model, cfg.use_media_engine) {
+    // 2. Boot companion Media Engine Kernel PRX (unbound_me.prx) BEFORE init_edram() so any
+    //    4 MB EDRAM unlock performed in kernel mode is picked up by GeRenderer immediately!
+    let mut me = match MediaEnginePipeline::init(cfg.use_media_engine) {
         Some(p) => p,
-        None => halt_with_error("Failed to allocate audio scratch buffer in user memory"),
+        None => halt_with_error("Failed to allocate Media Engine / audio buffers in user memory"),
     };
     unsafe {
         (*scratch).active_me_backend = match me.backend {
             MeBackend::AllegrexUserMode => 0,
-            MeBackend::MistInjectedSyscall => 2,
+            MeBackend::DualCoreMediaEngine => 2,
         };
     }
+
+    // 3. Initialize 16-bit PSM_5551 EDRAM layout (4 MB split if unlocked, else 2 MB) & GE renderer
+    let edram = init_edram(cfg.unlock_4mb_vram);
+    let mut ge = GeRenderer::init(edram);
 
     // 4. Start dedicated background PSP 44.1 kHz stereo audio thread with SPSC ring buffer
     let audio_engine = PspAudioEngine::start();
 
-    // 5. Boot GBA hardware core + full MIPS Allegrex JIT + Flash1M save slot + PSP RTC
+    // 5. Boot GBA hardware core + 2 MB gpSP-class MIPS Allegrex JIT (1 MB on 32 MB PSP-1000)
     let keypad_tiles_offset = pak.header.keypad_tiles_offset;
-    let mut gba = Box::new(GbaSystem::new(pak.rom, &pak.hints));
+    let jit_bytes = if pak.resident_in_ram {
+        2 * 1024 * 1024
+    } else {
+        1024 * 1024
+    };
+    let mut gba = Box::new(GbaSystem::new_with_jit_capacity(
+        pak.rom, &pak.hints, jit_bytes,
+    ));
     gba.dynarec_enabled = cfg.use_mips_dynarec;
     if cfg.psp_button_prompts {
         gba.sync_psp_keypad_icons(keypad_tiles_offset, cfg.swap_ab);
@@ -215,8 +237,17 @@ fn psp_main() {
     let mut rtc_sync_counter: u32 = 0;
     let mut save_flush_cooldown: u32 = 0;
     let mut consecutive_skips: u8 = 0;
+    let mut pace_counter: u32 = 0;
     let mut last_frame_us: u32 = TARGET_FRAME_US;
+    let mut last_cpu_us: u32 = 0;
+    let mut last_ppu_us: u32 = 0;
+    let mut last_ge_us: u32 = 0;
     let mut fps_x10: u32 = 600;
+    let mut rendered_frames_win: u32 = 0;
+    let mut vis_fps: u32 = 60;
+    let mut win_start_us: u32 = unsafe { sys::sceKernelGetSystemTimeLow() };
+
+    const MENU_ITEMS: usize = 10;
 
     loop {
         let frame_start_us = unsafe { sys::sceKernelGetSystemTimeLow() };
@@ -227,45 +258,54 @@ fn psp_main() {
         if toggle_menu {
             settings_open = !settings_open;
             if settings_open {
+                // Drain any in-flight Media Engine job cleanly before pausing in Settings
+                let _ = me.wait_inflight();
                 audio_engine.clear();
                 settings_dirty = true;
             } else {
                 save_settings(&cfg);
                 ge.restore_display();
+                win_start_us = unsafe { sys::sceKernelGetSystemTimeLow() };
+                rendered_frames_win = 0;
             }
         }
 
         if settings_open {
             if ctrl.is_pressed(CtrlButtons::UP) {
-                menu_cursor = if menu_cursor == 0 { 8 } else { menu_cursor - 1 };
+                menu_cursor = if menu_cursor == 0 {
+                    MENU_ITEMS - 1
+                } else {
+                    menu_cursor - 1
+                };
                 settings_dirty = true;
             } else if ctrl.is_pressed(CtrlButtons::DOWN) {
-                menu_cursor = (menu_cursor + 1) % 9;
+                menu_cursor = (menu_cursor + 1) % MENU_ITEMS;
                 settings_dirty = true;
             } else if ctrl.is_pressed(CtrlButtons::CROSS) || ctrl.is_pressed(CtrlButtons::RIGHT) {
                 settings_dirty = true;
                 match menu_cursor {
                     0 => cfg.display_mode = cycle_display_mode(cfg.display_mode),
-                    1 => cfg.bilinear_filter = !cfg.bilinear_filter,
-                    2 => {
+                    1 => cfg.frame_pace = cycle_frame_pace(cfg.frame_pace),
+                    2 => cfg.bilinear_filter = !cfg.bilinear_filter,
+                    3 => {
                         cfg.swap_ab = !cfg.swap_ab;
                         if cfg.psp_button_prompts {
                             gba.sync_psp_keypad_icons(keypad_tiles_offset, cfg.swap_ab);
                         }
                     }
-                    3 => {
+                    4 => {
                         cfg.turbo_speed = match cfg.turbo_speed {
                             TurboSpeed::X2 => TurboSpeed::X3,
                             TurboSpeed::X3 => TurboSpeed::X2,
                         };
                     }
-                    4 => {
+                    5 => {
                         cfg.clock_profile = cycle_clock(cfg.clock_profile);
                         apply_clock_profile(cfg.clock_profile);
                     }
-                    5 => cfg.use_mips_dynarec = !cfg.use_mips_dynarec,
-                    6 => cfg.psp_button_prompts = !cfg.psp_button_prompts,
-                    7 => {
+                    6 => cfg.use_mips_dynarec = !cfg.use_mips_dynarec,
+                    7 => cfg.psp_button_prompts = !cfg.psp_button_prompts,
+                    8 => {
                         let next_slot = (cfg.active_save_slot % 3) + 1;
                         if gba.save_dirty() {
                             let _ = write_save_slot(cfg.active_save_slot, gba.save_bytes());
@@ -294,15 +334,22 @@ fn psp_main() {
             if settings_dirty {
                 settings_dirty = false;
                 let (cpu_mhz, _, _) = cfg.clock_profile.clocks_mhz();
+                let total_cyc = gba.jit_cycles.saturating_add(gba.interp_cycles).max(1);
+                let jit_pct = ((gba.jit_cycles.saturating_mul(100)) / total_cyc) as u32;
                 psp::dprintln!(
-                    "\n=== POKEMON UNBOUND PSP SETTINGS ===\n\
-                     HW: VRAM={}MB{} (16b) | SRAM={} | RAM={} ({}KB)\n\
-                     Perf: {}.{} FPS ({}ms) | JIT={} ({} blks)\n\
-                     [{}] 0:Display={} | 1:Filter={} | 2:Swap={}\n\
-                     3:Turbo={}x | 4:Clock={}MHz | 5:JIT={} | 6:Prompts={} | 7:Slot={}\n\
+                    "\n=== POKEMON UNBOUND PSP v0.4.0 SETTINGS ===\n\
+                     HW: VRAM={}MB{} | SRAM={} | RAM={} ({}KB) | ME={}\n\
+                     Perf: {}.{} game FPS (vis {} FPS) | CPU={}ms PPU={}ms GE={}ms\n\
+                     JIT: {}% ({} blks, {} wraps, {}KB cache)\n\
+                     [{}] 0:Display={} | 1:Pace={} | 2:Filter={}\n\
+                     3:Swap={} | 4:Turbo={}x | 5:Clock={}MHz | 6:JIT={} | 7:Prompts={} | 8:Slot={}\n\
                      (D-Pad: Move | X: Toggle | O or SELECT+TRIANGLE: Resume)",
                     edram.total_bytes / (1024 * 1024),
-                    if edram.unlocked_4mb { " (4MB)" } else { "" },
+                    if edram.unlocked_4mb || me.edram_4mb_unlocked_by_prx() {
+                        " (4MB)"
+                    } else {
+                        ""
+                    },
                     if sram_ok { "16KB" } else { "Heap" },
                     if pak.resident_in_ram {
                         "64MB Full-ROM"
@@ -314,13 +361,28 @@ fn psp_main() {
                     } else {
                         pak.lru_cache_kb
                     },
+                    if me.is_dual_core() {
+                        "DUAL-CORE 333MHz"
+                    } else {
+                        "Allegrex"
+                    },
                     fps_x10 / 10,
                     fps_x10 % 10,
-                    last_frame_us / 1000,
-                    if cfg.use_mips_dynarec { "ON" } else { "OFF" },
+                    vis_fps,
+                    last_cpu_us / 1000,
+                    if me.is_dual_core() {
+                        me.last_me_render_us() / 1000
+                    } else {
+                        last_ppu_us / 1000
+                    },
+                    last_ge_us / 1000,
+                    jit_pct,
                     gba.dynarec.compiled_count,
+                    gba.dynarec.cache_wraps,
+                    gba.dynarec.code_bytes_used() / 1024,
                     menu_cursor,
                     cfg.display_mode.label(),
+                    cfg.frame_pace.label(),
                     if cfg.bilinear_filter {
                         "Linear"
                     } else {
@@ -354,8 +416,8 @@ fn psp_main() {
             PSP_TEX_WIDTH
         };
 
-        // Execute 1 frame normally, or 2x/3x frames when holding Square (Turbo).
-        // Captures only the 10 KB per-scanline LCD register table (skipping the 96 KB VRAM copy).
+        // 1. Run GBA CPU on Allegrex (runs IN PARALLEL with previous frame's Media Engine PPU!)
+        let cpu_t0 = unsafe { sys::sceKernelGetSystemTimeLow() };
         let steps = if turbo {
             cfg.turbo_speed.multiplier()
         } else {
@@ -367,19 +429,76 @@ fn psp_main() {
             }
             gba.step_frame_into_lines(&mut scanlines, Some(flush_jit_icache));
         }
+        let cpu_us = unsafe { sys::sceKernelGetSystemTimeLow() }.wrapping_sub(cpu_t0);
+        last_cpu_us = (last_cpu_us * 3 + cpu_us) / 4;
 
-        // Adaptive frameskip (max 2 consecutive skips) ONLY if previous frame exceeded 20 ms,
-        // keeping audio 100% continuous and gameplay at full real-time speed on real 333 MHz PSPs.
-        let skip_video = !turbo && last_frame_us > 20_000 && consecutive_skips < 2;
+        // 2. Decide whether to skip PPU video render this frame according to FramePace
+        //    (GBA CPU logic + audio ALWAYS run at 100% speed even when video frames are skipped!)
+        pace_counter = pace_counter.wrapping_add(1);
+        let skip_video = if turbo {
+            false
+        } else {
+            match cfg.frame_pace {
+                FramePace::Auto60 => last_frame_us > 17_500 && consecutive_skips < 2,
+                FramePace::Steady30 => (pace_counter & 1) != 0,
+                FramePace::Perf20 => (pace_counter % 3) != 0,
+            }
+        };
+        if skip_video {
+            consecutive_skips = consecutive_skips.saturating_add(1);
+        } else {
+            consecutive_skips = 0;
+        }
 
-        let vme_used = if skip_video {
-            consecutive_skips += 1;
+        // 3. Dual-Core Media Engine Pipeline vs Single-Core Allegrex Scratchpad+VFPU Pipeline
+        let mut vme_used = false;
+        if me.is_dual_core() {
+            // Collect previous frame finished in parallel on the secondary 333 MHz Media Engine
+            let ge_t0 = unsafe { sys::sceKernelGetSystemTimeLow() };
+            if let Some((stereo_pcm, used_vme, rendered_video, prev_stride)) = me.wait_inflight() {
+                vme_used = used_vme;
+                audio_engine.push_stereo(stereo_pcm);
+                if rendered_video {
+                    rendered_frames_win += 1;
+                    let elapsed_before_vsync =
+                        unsafe { sys::sceKernelGetSystemTimeLow() }.wrapping_sub(frame_start_us);
+                    let wait_vblank = !turbo
+                        && cfg.frame_pace == FramePace::Auto60
+                        && elapsed_before_vsync < 15_000;
+                    ge.present_edram_texture(
+                        prev_stride,
+                        cfg.display_mode,
+                        cfg.bilinear_filter,
+                        wait_vblank,
+                    );
+                }
+            }
+            let ge_us = unsafe { sys::sceKernelGetSystemTimeLow() }.wrapping_sub(ge_t0);
+            last_ge_us = (last_ge_us * 3 + ge_us) / 4;
+
+            // Submit THIS frame asynchronously to the Media Engine (returns immediately!)
+            let edram_dst = ge.back_tex_uncached_ptr();
+            if me.submit_async_frame(
+                &mut gba.bus,
+                &scanlines,
+                wide_mode,
+                edram_dst,
+                tex_stride,
+                cfg.use_vme_audio,
+                skip_video,
+            ) {
+                gba.apu_mut().clear_batch();
+            }
+        } else if skip_video {
+            let ppu_t0 = unsafe { sys::sceKernelGetSystemTimeLow() };
             let (stereo_pcm, used_vme) = me.mix_audio_only(&gba.apu().batch, cfg.use_vme_audio);
             audio_engine.push_stereo(stereo_pcm);
             gba.apu_mut().clear_batch();
-            used_vme
+            vme_used = used_vme;
+            let ppu_us = unsafe { sys::sceKernelGetSystemTimeLow() }.wrapping_sub(ppu_t0);
+            last_ppu_us = (last_ppu_us * 3 + ppu_us) / 4;
         } else {
-            consecutive_skips = 0;
+            let ppu_t0 = unsafe { sys::sceKernelGetSystemTimeLow() };
             let edram_dst = ge.back_tex_uncached_ptr();
             let (stereo_pcm, used_vme) = me.render_direct_to_edram(
                 &gba.bus.vram,
@@ -395,29 +514,47 @@ fn psp_main() {
             );
             audio_engine.push_stereo(stereo_pcm);
             gba.apu_mut().clear_batch();
+            vme_used = used_vme;
+            let ppu_us = unsafe { sys::sceKernelGetSystemTimeLow() }.wrapping_sub(ppu_t0);
+            last_ppu_us = (last_ppu_us * 3 + ppu_us) / 4;
 
+            let ge_t0 = unsafe { sys::sceKernelGetSystemTimeLow() };
+            rendered_frames_win += 1;
             let elapsed_before_vsync =
                 unsafe { sys::sceKernelGetSystemTimeLow() }.wrapping_sub(frame_start_us);
-            let wait_vblank = !turbo && elapsed_before_vsync < 15_000;
+            let wait_vblank =
+                !turbo && cfg.frame_pace == FramePace::Auto60 && elapsed_before_vsync < 15_000;
             ge.present_edram_texture(
                 tex_stride,
                 cfg.display_mode,
                 cfg.bilinear_filter,
                 wait_vblank,
             );
-            used_vme
-        };
+            let ge_us = unsafe { sys::sceKernelGetSystemTimeLow() }.wrapping_sub(ge_t0);
+            last_ge_us = (last_ge_us * 3 + ge_us) / 4;
+        }
 
-        let frame_us = unsafe { sys::sceKernelGetSystemTimeLow() }
-            .wrapping_sub(frame_start_us)
-            .max(1);
+        let now_us = unsafe { sys::sceKernelGetSystemTimeLow() };
+        let frame_us = now_us.wrapping_sub(frame_start_us).max(1);
         last_frame_us = (last_frame_us * 3 + frame_us) / 4;
         fps_x10 = (10_000_000u32 / last_frame_us.max(1000)).min(999);
+
+        let win_us = now_us.wrapping_sub(win_start_us);
+        if win_us >= 1_000_000 {
+            vis_fps = (rendered_frames_win.saturating_mul(1_000_000)) / win_us;
+            rendered_frames_win = 0;
+            win_start_us = now_us;
+        }
 
         // Update 16 KB Scratchpad SRAM telemetry counters
         unsafe {
             (*scratch).frame_counter = (*scratch).frame_counter.wrapping_add(1);
-            (*scratch).allegrex_us = frame_us;
+            (*scratch).allegrex_us = last_cpu_us;
+            (*scratch).me_render_us = if me.is_dual_core() {
+                me.last_me_render_us()
+            } else {
+                last_ppu_us
+            };
             (*scratch).fps_x10 = fps_x10;
             (*scratch).active_vme_audio = u32::from(vme_used);
             (*scratch).jit_blocks_compiled = gba.dynarec.compiled_count;

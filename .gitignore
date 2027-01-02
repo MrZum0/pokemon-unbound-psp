@@ -1,5 +1,6 @@
 /target
 /psp-runtime/target
+/psp-me-prx/target
 /out
 /dist
 *.gba
